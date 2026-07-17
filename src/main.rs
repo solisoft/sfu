@@ -58,12 +58,13 @@ fn main() -> Result<()> {
 
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let media = engine::Engine::new(socket, advertised, cmd_rx, cfg.audio_slots, cfg.video_slots)?;
-    std::thread::Builder::new()
+    let media_thread = std::thread::Builder::new()
         .name("sfu-media".into())
         .spawn(move || media.run())
         .context("spawning media thread")?;
 
-    // Control plane on the tokio runtime.
+    // Control plane on the tokio runtime. When it returns, `cmd_tx` is dropped
+    // with the router state, which signals the media thread to exit.
     let control_addr = cfg.control_addr;
     let state = control::AppState {
         cfg: std::sync::Arc::new(cfg),
@@ -73,7 +74,7 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    rt.block_on(async move {
+    let serve_result = rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(control_addr)
             .await
             .with_context(|| format!("binding control {control_addr}"))?;
@@ -85,5 +86,11 @@ fn main() -> Result<()> {
             })
             .await
             .context("control server")
-    })
+    });
+    // Join media so we don't tear down mid-datagram (and so process exit
+    // status reflects a clean stop).
+    if let Err(e) = media_thread.join() {
+        tracing::warn!("media thread panicked: {e:?}");
+    }
+    serve_result
 }

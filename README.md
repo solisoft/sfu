@@ -46,8 +46,12 @@ with soli-proxy for TLS; never proxy the UDP port.
 | `POST /v1/sessions` | `{token, sdp_offer, peers?}` | `{session_id, sdp_answer}` |
 | `PATCH /v1/sessions/:id` | `{token, peers}` | 204 |
 | `DELETE /v1/sessions/:id` | `{token}` | 204 |
-| `GET /v1/stats` | - | `{sessions, rooms}` |
+| `POST /v1/sessions/:id/slots` | `{token}` | `{slot_mid: publisher_user_id}` |
+| `GET /v1/stats` | `Authorization: Bearer <token>` | `{sessions, rooms}` |
 | `GET /healthz` | - | `ok` |
+
+`/v1/stats` requires any valid session token (Bearer) so room names are not
+leaked from an unauthenticated probe. `/healthz` stays open for load balancers.
 
 `peers` is the list of user_ids this subscriber should hear; `null`/omitted
 means everyone in the room. Re-PATCH it whenever the conversation group

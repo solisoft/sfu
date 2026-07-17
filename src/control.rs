@@ -5,21 +5,23 @@
 //!   POST   /v1/sessions          {token, sdp_offer, peers?} -> {session_id, sdp_answer}
 //!   PATCH  /v1/sessions/:id      {token, peers}             -> 204
 //!   DELETE /v1/sessions/:id      {token}                    -> 204
-//!   GET    /v1/stats                                        -> {sessions, rooms}
+//!   POST   /v1/sessions/:id/slots {token}                   -> {slot_mid: user_id}
+//!   GET    /v1/stats             Authorization: Bearer …    -> {sessions, rooms}
 //!   GET    /healthz                                         -> ok
 
 use crate::auth;
 use crate::config::Config;
 use crate::engine::{Cmd, StatsSnapshot};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::header::{HeaderMap, AUTHORIZATION};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,12 +30,19 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    // The browser calls this API cross-origin from the bonfire origin; SDP
-    // exchange carries its own HMAC token, so a permissive CORS is fine.
+    // Browser clients call this from the bonfire origin; auth is the HMAC
+    // token on every mutating route. Reflect any origin (token is the ACL)
+    // but only the methods / headers we actually use.
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([axum::http::header::CONTENT_TYPE, AUTHORIZATION]);
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/stats", get(stats))
@@ -182,7 +191,16 @@ async fn slots(
     }
 }
 
-async fn stats(State(state): State<AppState>) -> Response {
+/// Room names are sensitive (tenants / office ids). Require any valid SFU
+/// token via `Authorization: Bearer <token>` so a publicly reachable control
+/// plane does not leak occupancy maps unauthenticated.
+async fn stats(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return err(StatusCode::UNAUTHORIZED, "missing bearer token");
+    };
+    if authenticate(&state, token).is_none() {
+        return err(StatusCode::UNAUTHORIZED, "invalid token");
+    }
     let (reply, rx) = oneshot::channel();
     if state.cmd_tx.send(Cmd::Stats { reply }).await.is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine down");
@@ -191,4 +209,13 @@ async fn stats(State(state): State<AppState>) -> Response {
         Ok(snap) => Json::<StatsSnapshot>(snap).into_response(),
         Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine down"),
     }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
 }

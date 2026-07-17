@@ -32,7 +32,7 @@
     </tr>
     <tr>
       <td><span class="m get">GET</span><code>/v1/stats</code></td>
-      <td>-</td>
+      <td><code>Authorization: Bearer &lt;token&gt;</code></td>
       <td><code>{sessions, rooms}</code></td>
     </tr>
     <tr>
@@ -65,12 +65,25 @@
   <p>
     When the conversation changes shape (someone walks up, a circle locks),
     PATCH the new peer set. Takes effect on the next packet - no media
-    interruption.
+    interruption. Slots bound to publishers no longer in <code>peers</code>
+    are released immediately so free capacity is available for newcomers.
   </p>
   <pre data-lang="http"><code>PATCH /v1/sessions/3
 { "token": "sfu1....", "peers": ["user-7", "user-12", "user-31"] }
 
 204 No Content</code></pre>
+
+  <h2>Stats</h2>
+  <p>
+    Occupancy (including room names) requires any valid SFU token so a
+    publicly reachable control plane does not leak tenant ids unauthenticated.
+    <code>/healthz</code> stays open for load balancers.
+  </p>
+  <pre data-lang="http"><code>GET /v1/stats
+Authorization: Bearer sfu1....
+
+200 OK
+{ "sessions": 12, "rooms": { "spatial:acme": 4, "spatial:beta": 8 } }</code></pre>
 
   <h2>Who is on which slot</h2>
   <p>

@@ -28,6 +28,7 @@ use str0m::channel::ChannelId;
 use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 
 /// Max UDP datagram we accept (Ethernet MTU-ish; WebRTC keeps under this).
@@ -93,12 +94,103 @@ pub struct StatsSnapshot {
 
 /// One pre-allocated downstream m-line of a subscriber, dynamically bound to
 /// a publisher's upstream track.
+#[derive(Clone, Debug)]
 struct Slot {
     mid: Mid,
     kind: MediaKind,
     /// (publisher session id, publisher's upstream mid) currently mapped here.
     src: Option<(u64, Mid)>,
     last_data: Instant,
+}
+
+/// Downstream slot table for a subscriber. Extracted so binding / release
+/// logic is unit-testable without standing up a full `Rtc`.
+#[derive(Clone, Debug, Default)]
+struct SlotTable {
+    slots: Vec<Slot>,
+}
+
+impl SlotTable {
+    fn push(&mut self, mid: Mid, kind: MediaKind, now: Instant) {
+        self.slots.push(Slot {
+            mid,
+            kind,
+            src: None,
+            last_data: now,
+        });
+    }
+
+    fn count_kind(&self, kind: MediaKind) -> usize {
+        self.slots.iter().filter(|s| s.kind == kind).count()
+    }
+
+    /// Find the slot currently bound to `(publisher, mid)`, or bind a free /
+    /// stealable one. Returns `(slot_mid, newly_bound)`.
+    fn slot_for(&mut self, src: (u64, Mid), kind: MediaKind, now: Instant) -> Option<(Mid, bool)> {
+        if let Some(s) = self
+            .slots
+            .iter_mut()
+            .find(|s| s.kind == kind && s.src == Some(src))
+        {
+            s.last_data = now;
+            return Some((s.mid, false));
+        }
+        // free slot first, otherwise steal the longest-idle one past SLOT_IDLE_STEAL
+        let candidate = self
+            .slots
+            .iter_mut()
+            .filter(|s| s.kind == kind)
+            .filter(|s| s.src.is_none() || now.duration_since(s.last_data) > SLOT_IDLE_STEAL)
+            .min_by_key(|s| (s.src.is_some(), s.last_data));
+        let s = candidate?;
+        s.src = Some(src);
+        s.last_data = now;
+        Some((s.mid, true))
+    }
+
+    /// Unbind every slot fed by a departed publisher session.
+    fn release_publisher(&mut self, publisher_id: u64) {
+        for s in self.slots.iter_mut() {
+            if matches!(s.src, Some((id, _)) if id == publisher_id) {
+                s.src = None;
+            }
+        }
+    }
+
+    /// Unbind publishers that are no longer heard (peer-set shrink) or whose
+    /// session has already gone away.
+    fn release_unheard(&mut self, peers: &Option<Vec<String>>, pub_users: &HashMap<u64, String>) {
+        for s in self.slots.iter_mut() {
+            let Some((pub_id, _)) = s.src else { continue };
+            let heard = match pub_users.get(&pub_id) {
+                None => false, // publisher session gone
+                Some(user) => match peers {
+                    None => true,
+                    Some(list) => list.iter().any(|u| u == user),
+                },
+            };
+            if !heard {
+                s.src = None;
+            }
+        }
+    }
+
+    fn bindings(&self) -> impl Iterator<Item = (Mid, u64)> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|s| s.src.map(|(pub_id, _)| (s.mid, pub_id)))
+    }
+
+    fn src_for_mid(&self, mid: Mid) -> Option<(u64, Mid)> {
+        self.slots.iter().find(|s| s.mid == mid).and_then(|s| s.src)
+    }
+}
+
+fn hears(peers: &Option<Vec<String>>, publisher_user: &str) -> bool {
+    match peers {
+        None => true,
+        Some(list) => list.iter().any(|u| u == publisher_user),
+    }
 }
 
 struct Client {
@@ -111,51 +203,9 @@ struct Client {
     /// Their upstream (publishing) m-lines.
     uplinks: HashMap<Mid, MediaKind>,
     /// Our pre-allocated downstream m-lines toward them.
-    slots: Vec<Slot>,
+    slots: SlotTable,
     connected: bool,
     _data_channels: Vec<ChannelId>,
-}
-
-impl Client {
-    fn hears(&self, publisher_user: &str) -> bool {
-        match &self.peers {
-            None => true,
-            Some(list) => list.iter().any(|u| u == publisher_user),
-        }
-    }
-
-    /// Find the slot currently bound to (publisher, mid), or bind a free /
-    /// stealable one. Returns the slot mid to write on.
-    fn slot_for(&mut self, src: (u64, Mid), kind: MediaKind, now: Instant) -> Option<Mid> {
-        if let Some(s) = self
-            .slots
-            .iter_mut()
-            .find(|s| s.kind == kind && s.src == Some(src))
-        {
-            s.last_data = now;
-            return Some(s.mid);
-        }
-        // a free slot first, otherwise steal the longest-idle one
-        let candidate = self
-            .slots
-            .iter_mut()
-            .filter(|s| s.kind == kind)
-            .filter(|s| s.src.is_none() || now.duration_since(s.last_data) > SLOT_IDLE_STEAL)
-            .min_by_key(|s| (s.src.is_some(), s.last_data));
-        let s = candidate?;
-        s.src = Some(src);
-        s.last_data = now;
-        Some(s.mid)
-    }
-
-    /// Unbind every slot fed by a departed publisher.
-    fn release_publisher(&mut self, publisher_id: u64) {
-        for s in self.slots.iter_mut() {
-            if matches!(s.src, Some((id, _)) if id == publisher_id) {
-                s.src = None;
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -194,11 +244,15 @@ impl Engine {
         })
     }
 
-    /// Blocking loop - run on a dedicated thread.
+    /// Blocking loop - run on a dedicated thread. Exits when the control
+    /// plane drops its command sender (process shutdown).
     pub fn run(mut self) {
         let mut buf = vec![0u8; MAX_DATAGRAM];
         loop {
-            self.drain_commands();
+            if !self.drain_commands() {
+                tracing::info!("media engine shutting down");
+                break;
+            }
             self.drive_clients();
             self.read_socket(&mut buf);
             self.reap_dead();
@@ -207,89 +261,112 @@ impl Engine {
 
     // ---- control plane ----------------------------------------------------
 
-    fn drain_commands(&mut self) {
-        while let Ok(cmd) = self.cmd_rx.try_recv() {
-            match cmd {
-                Cmd::NewSession {
-                    claims,
-                    offer_sdp,
-                    peers,
-                    reply,
-                } => {
-                    let res = self.accept_session(claims, &offer_sdp, peers);
-                    let _ = reply.send(res);
-                }
-                Cmd::SetPeers {
-                    session_id,
-                    user_id,
-                    peers,
-                    reply,
-                } => {
-                    let res = match self
-                        .clients
-                        .iter_mut()
-                        .find(|c| c.id == session_id && c.user_id == user_id)
-                    {
-                        Some(c) => {
-                            c.peers = peers;
-                            Ok(())
-                        }
-                        None => Err(anyhow::anyhow!("unknown session")),
-                    };
-                    let _ = reply.send(res);
-                }
-                Cmd::Drop {
-                    session_id,
-                    user_id,
-                    reply,
-                } => {
-                    let before = self.clients.len();
-                    self.clients
-                        .retain(|c| !(c.id == session_id && c.user_id == user_id));
-                    if self.clients.len() < before {
-                        self.publisher_gone(session_id);
-                        let _ = reply.send(Ok(()));
-                    } else {
-                        let _ = reply.send(Err(anyhow::anyhow!("unknown session")));
-                    }
-                }
-                Cmd::Slots {
-                    session_id,
-                    user_id,
-                    reply,
-                } => {
-                    let res = match self
-                        .clients
-                        .iter()
-                        .position(|c| c.id == session_id && c.user_id == user_id)
-                    {
-                        Some(idx) => {
-                            // slot mid -> the user_id of the session feeding it
-                            let mut map = HashMap::new();
-                            for s in &self.clients[idx].slots {
-                                let Some((pub_id, _)) = s.src else { continue };
-                                if let Some(p) = self.clients.iter().find(|c| c.id == pub_id) {
-                                    map.insert(s.mid.to_string(), p.user_id.clone());
-                                }
-                            }
-                            Ok(map)
-                        }
-                        None => Err(anyhow::anyhow!("unknown session")),
-                    };
-                    let _ = reply.send(res);
-                }
-                Cmd::Stats { reply } => {
-                    let mut rooms: HashMap<String, usize> = HashMap::new();
-                    for c in &self.clients {
-                        *rooms.entry(c.room.clone()).or_default() += 1;
-                    }
-                    let _ = reply.send(StatsSnapshot {
-                        sessions: self.clients.len(),
-                        rooms,
-                    });
-                }
+    /// Drain pending control commands. Returns `false` when the control
+    /// channel is closed (all senders dropped) and the media loop should exit.
+    fn drain_commands(&mut self) -> bool {
+        loop {
+            match self.cmd_rx.try_recv() {
+                Ok(cmd) => self.handle_cmd(cmd),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
             }
         }
+    }
+
+    fn handle_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::NewSession {
+                claims,
+                offer_sdp,
+                peers,
+                reply,
+            } => {
+                let res = self.accept_session(claims, &offer_sdp, peers);
+                let _ = reply.send(res);
+            }
+            Cmd::SetPeers {
+                session_id,
+                user_id,
+                peers,
+                reply,
+            } => {
+                let res = self.set_peers(session_id, &user_id, peers);
+                let _ = reply.send(res);
+            }
+            Cmd::Drop {
+                session_id,
+                user_id,
+                reply,
+            } => {
+                let before = self.clients.len();
+                self.clients
+                    .retain(|c| !(c.id == session_id && c.user_id == user_id));
+                if self.clients.len() < before {
+                    self.publisher_gone(session_id);
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(anyhow::anyhow!("unknown session")));
+                }
+            }
+            Cmd::Slots {
+                session_id,
+                user_id,
+                reply,
+            } => {
+                let res = self.slot_bindings(session_id, &user_id);
+                let _ = reply.send(res);
+            }
+            Cmd::Stats { reply } => {
+                let mut rooms: HashMap<String, usize> = HashMap::new();
+                for c in &self.clients {
+                    *rooms.entry(c.room.clone()).or_default() += 1;
+                }
+                let _ = reply.send(StatsSnapshot {
+                    sessions: self.clients.len(),
+                    rooms,
+                });
+            }
+        }
+    }
+
+    /// Replace the peer set and immediately free slots bound to publishers
+    /// the subscriber no longer hears (proximity group shrink / walk-away).
+    fn set_peers(
+        &mut self,
+        session_id: u64,
+        user_id: &str,
+        peers: Option<Vec<String>>,
+    ) -> Result<()> {
+        let pub_users: HashMap<u64, String> = self
+            .clients
+            .iter()
+            .map(|c| (c.id, c.user_id.clone()))
+            .collect();
+        let Some(c) = self
+            .clients
+            .iter_mut()
+            .find(|c| c.id == session_id && c.user_id == user_id)
+        else {
+            return Err(anyhow::anyhow!("unknown session"));
+        };
+        c.peers = peers;
+        c.slots.release_unheard(&c.peers, &pub_users);
+        Ok(())
+    }
+
+    fn slot_bindings(&self, session_id: u64, user_id: &str) -> Result<HashMap<String, String>> {
+        let idx = self
+            .clients
+            .iter()
+            .position(|c| c.id == session_id && c.user_id == user_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
+        let mut map = HashMap::new();
+        for (mid, pub_id) in self.clients[idx].slots.bindings() {
+            if let Some(p) = self.clients.iter().find(|c| c.id == pub_id) {
+                map.insert(mid.to_string(), p.user_id.clone());
+            }
+        }
+        Ok(map)
     }
 
     fn accept_session(
@@ -333,7 +410,7 @@ impl Engine {
             peers,
             rtc,
             uplinks: HashMap::new(),
-            slots: Vec::new(),
+            slots: SlotTable::default(),
             connected: false,
             _data_channels: Vec::new(),
         });
@@ -412,16 +489,10 @@ impl Engine {
                             MediaKind::Audio => self.audio_slots,
                             MediaKind::Video => self.video_slots,
                         };
-                        let have = c.slots.iter().filter(|s| s.kind == added.kind).count();
-                        if have >= cap {
+                        if c.slots.count_kind(added.kind) >= cap {
                             tracing::debug!(session = c.id, mid = %added.mid, "slot over cap, ignored");
                         } else {
-                            c.slots.push(Slot {
-                                mid: added.mid,
-                                kind: added.kind,
-                                src: None,
-                                last_data: now,
-                            });
+                            c.slots.push(added.mid, added.kind, now);
                             tracing::debug!(session = c.id, mid = %added.mid, kind = ?added.kind, "slot");
                         }
                     }
@@ -432,12 +503,7 @@ impl Engine {
             Event::KeyframeRequest(req) => {
                 // A subscriber asks for a keyframe on one of its slots:
                 // relay to the publisher currently feeding that slot.
-                let src = self.clients[idx]
-                    .slots
-                    .iter()
-                    .find(|s| s.mid == req.mid)
-                    .and_then(|s| s.src);
-                if let Some((pub_id, pub_mid)) = src {
+                if let Some((pub_id, pub_mid)) = self.clients[idx].slots.src_for_mid(req.mid) {
                     self.request_keyframe(pub_id, pub_mid, req.kind);
                 }
             }
@@ -464,23 +530,21 @@ impl Engine {
             }
             {
                 let sub = &self.clients[i];
-                if !sub.connected || sub.room != from_room || !sub.hears(&from_user) {
+                if !sub.connected || sub.room != from_room || !hears(&sub.peers, &from_user) {
                     continue;
                 }
             }
-            let Some(slot_mid) = self.clients[i].slot_for((from_id, data.mid), kind, now) else {
+            let Some((slot_mid, newly_bound)) =
+                self.clients[i]
+                    .slots
+                    .slot_for((from_id, data.mid), kind, now)
+            else {
                 continue; // no slot available - drop for this subscriber
             };
-            let newly_bound = {
-                // freshly bound video slots need a keyframe to start decoding
-                let sub = &self.clients[i];
-                kind == MediaKind::Video
-                    && sub.slots.iter().any(|s| {
-                        s.mid == slot_mid
-                            && s.last_data == now
-                            && s.src == Some((from_id, data.mid))
-                    })
-            };
+            // freshly bound video slots need a keyframe to start decoding
+            if newly_bound && kind == MediaKind::Video {
+                want_keyframe = true;
+            }
             let sub = &mut self.clients[i];
             let Some(writer) = sub.rtc.writer(slot_mid) else {
                 continue;
@@ -490,9 +554,6 @@ impl Engine {
             };
             if let Err(e) = writer.write(pt, data.network_time, data.time, data.data.clone()) {
                 tracing::debug!(session = sub.id, "write: {e}");
-            }
-            if newly_bound {
-                want_keyframe = true;
             }
         }
         if want_keyframe {
@@ -572,7 +633,140 @@ impl Engine {
 
     fn publisher_gone(&mut self, publisher_id: u64) {
         for c in self.clients.iter_mut() {
-            c.release_publisher(publisher_id);
+            c.slots.release_publisher(publisher_id);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (slot binding, peer filtering, steal policy)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mid(s: &str) -> Mid {
+        Mid::from(s)
+    }
+
+    fn table_with(kind: MediaKind, n: usize, now: Instant) -> SlotTable {
+        let mut t = SlotTable::default();
+        for i in 0..n {
+            t.push(mid(&format!("{kind:?}{i}")), kind, now);
+        }
+        t
+    }
+
+    #[test]
+    fn hears_everyone_when_peers_none() {
+        assert!(hears(&None, "anyone"));
+    }
+
+    #[test]
+    fn hears_only_listed_peers() {
+        let peers = Some(vec!["a".into(), "b".into()]);
+        assert!(hears(&peers, "a"));
+        assert!(hears(&peers, "b"));
+        assert!(!hears(&peers, "c"));
+    }
+
+    #[test]
+    fn slot_for_binds_free_then_reuses() {
+        let now = Instant::now();
+        let mut t = table_with(MediaKind::Audio, 2, now);
+        let src = (1, mid("up"));
+        let (s1, new1) = t.slot_for(src, MediaKind::Audio, now).unwrap();
+        let (s2, new2) = t.slot_for(src, MediaKind::Audio, now).unwrap();
+        assert!(new1);
+        assert!(!new2);
+        assert_eq!(s1, s2);
+        // only one slot occupied
+        assert_eq!(t.slots.iter().filter(|s| s.src.is_some()).count(), 1);
+    }
+
+    #[test]
+    fn slot_for_fills_free_slots_before_stealing() {
+        let now = Instant::now();
+        let mut t = table_with(MediaKind::Audio, 2, now);
+        let (a, _) = t.slot_for((1, mid("u1")), MediaKind::Audio, now).unwrap();
+        let (b, _) = t.slot_for((2, mid("u2")), MediaKind::Audio, now).unwrap();
+        assert_ne!(a, b);
+        // both occupied; a third publisher with no idle steal window fails
+        assert!(t.slot_for((3, mid("u3")), MediaKind::Audio, now).is_none());
+    }
+
+    #[test]
+    fn slot_for_steals_longest_idle_past_threshold() {
+        let t0 = Instant::now();
+        let mut t = table_with(MediaKind::Video, 1, t0);
+        let (stolen_mid, _) = t.slot_for((1, mid("old")), MediaKind::Video, t0).unwrap();
+        // mark as idle past the steal window
+        t.slots[0].last_data = t0;
+        let later = t0 + SLOT_IDLE_STEAL + Duration::from_millis(1);
+        let (got, newly) = t
+            .slot_for((2, mid("new")), MediaKind::Video, later)
+            .unwrap();
+        assert_eq!(got, stolen_mid);
+        assert!(newly);
+        assert_eq!(t.slots[0].src, Some((2, mid("new"))));
+    }
+
+    #[test]
+    fn slot_for_does_not_steal_before_idle_threshold() {
+        let t0 = Instant::now();
+        let mut t = table_with(MediaKind::Video, 1, t0);
+        t.slot_for((1, mid("old")), MediaKind::Video, t0).unwrap();
+        let soon = t0 + Duration::from_secs(1); // < SLOT_IDLE_STEAL
+        assert!(t
+            .slot_for((2, mid("new")), MediaKind::Video, soon)
+            .is_none());
+    }
+
+    #[test]
+    fn release_publisher_clears_matching_slots() {
+        let now = Instant::now();
+        let mut t = table_with(MediaKind::Audio, 2, now);
+        t.slot_for((10, mid("a")), MediaKind::Audio, now).unwrap();
+        t.slot_for((20, mid("b")), MediaKind::Audio, now).unwrap();
+        t.release_publisher(10);
+        assert!(t.slots.iter().any(|s| s.src == Some((20, mid("b")))));
+        assert!(t.slots.iter().all(|s| s.src != Some((10, mid("a")))));
+    }
+
+    #[test]
+    fn release_unheard_drops_publishers_outside_peer_set() {
+        let now = Instant::now();
+        let mut t = table_with(MediaKind::Audio, 2, now);
+        t.slot_for((1, mid("a")), MediaKind::Audio, now).unwrap();
+        t.slot_for((2, mid("b")), MediaKind::Audio, now).unwrap();
+        let mut users = HashMap::new();
+        users.insert(1, "alice".into());
+        users.insert(2, "bob".into());
+        let peers = Some(vec!["alice".into()]);
+        t.release_unheard(&peers, &users);
+        let remaining: Vec<_> = t.bindings().map(|(_, id)| id).collect();
+        assert_eq!(remaining, vec![1]);
+    }
+
+    #[test]
+    fn release_unheard_drops_gone_publisher_sessions() {
+        let now = Instant::now();
+        let mut t = table_with(MediaKind::Audio, 1, now);
+        t.slot_for((99, mid("gone")), MediaKind::Audio, now)
+            .unwrap();
+        let users = HashMap::new(); // session 99 no longer present
+        t.release_unheard(&None, &users);
+        assert!(t.slots.iter().all(|s| s.src.is_none()));
+    }
+
+    #[test]
+    fn kind_isolation_audio_does_not_consume_video_slots() {
+        let now = Instant::now();
+        let mut t = SlotTable::default();
+        t.push(mid("v0"), MediaKind::Video, now);
+        assert!(t.slot_for((1, mid("up")), MediaKind::Audio, now).is_none());
+        let (m, _) = t.slot_for((1, mid("up")), MediaKind::Video, now).unwrap();
+        assert_eq!(m, mid("v0"));
     }
 }
