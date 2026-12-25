@@ -80,10 +80,7 @@ fn main() -> Result<()> {
             .with_context(|| format!("binding control {control_addr}"))?;
         tracing::info!("control: http://{control_addr}");
         axum::serve(listener, control::router(state))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-                tracing::info!("shutting down");
-            })
+            .with_graceful_shutdown(shutdown_signal())
             .await
             .context("control server")
     });
@@ -93,4 +90,29 @@ fn main() -> Result<()> {
         tracing::warn!("media thread panicked: {e:?}");
     }
     serve_result
+}
+
+/// Ctrl-C, or SIGTERM from systemd / `docker stop`: without the latter the
+/// default handler kills the process before the media thread is joined.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    tracing::info!("shutting down");
 }

@@ -16,15 +16,23 @@
 //! The control plane (axum, in main.rs) talks to this thread through an mpsc
 //! channel; replies ride oneshot channels. The UDP read timeout doubles as
 //! the command-poll tick, so a new session is admitted within ~20ms.
+//!
+//! Each loop turn blocks for at most one datagram, then drains what else is
+//! queued without blocking (bounded by READ_BUDGET) before driving the
+//! `Rtc`s again: under sustained media the socket never goes quiet for a
+//! whole TICK, so "read until timeout" would starve forwarding, str0m's
+//! timers and the command queue alike.
 
 use crate::auth::Claims;
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::channel::ChannelId;
+use str0m::crypto::dtls::DtlsCert;
 use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
@@ -37,6 +45,15 @@ const MAX_DATAGRAM: usize = 2000;
 const TICK: Duration = Duration::from_millis(20);
 /// A slot whose publisher said nothing for this long may be stolen.
 const SLOT_IDLE_STEAL: Duration = Duration::from_secs(3);
+/// Datagrams handled per loop turn before the `Rtc`s are driven again.
+const READ_BUDGET: usize = 64;
+/// A session that has not completed ICE+DTLS by then is dropped. ICE-lite
+/// never times out on its own while no remote candidate is known, so a
+/// client that posts an offer and vanishes would otherwise live forever.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(30);
+/// Minimum spacing of keyframe requests relayed to one publisher track, so
+/// a subscriber spamming PLI cannot make the whole group eat keyframes.
+const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 // ---------------------------------------------------------------------------
 // Control-plane commands
@@ -46,7 +63,9 @@ pub enum Cmd {
     /// Accept an SDP offer for an authenticated user; reply with the answer.
     NewSession {
         claims: Claims,
-        offer_sdp: String,
+        /// Parsed on the control plane so oversized / malformed SDP never
+        /// costs the media thread anything.
+        offer: SdpOffer,
         /// user_ids this subscriber should hear. None = everyone in the room.
         peers: Option<Vec<String>>,
         reply: oneshot::Sender<Result<NewSession>>,
@@ -54,25 +73,27 @@ pub enum Cmd {
     /// Replace the peer set of a session (conversation group changed shape).
     SetPeers {
         session_id: u64,
-        user_id: String,
+        claims: Claims,
         peers: Option<Vec<String>>,
         reply: oneshot::Sender<Result<()>>,
     },
     /// Tear a session down (client left the office).
     Drop {
         session_id: u64,
-        user_id: String,
+        claims: Claims,
         reply: oneshot::Sender<Result<()>>,
     },
-    /// Lightweight introspection for /v1/stats.
+    /// Lightweight introspection for /v1/stats, scoped to one room so a
+    /// token from one tenant cannot enumerate another tenant's rooms.
     Stats {
+        room: String,
         reply: oneshot::Sender<StatsSnapshot>,
     },
     /// The session's current slot bindings: slot mid -> publisher user_id.
     /// Clients poll this to label tiles (the slot model carries no identity).
     Slots {
         session_id: u64,
-        user_id: String,
+        claims: Claims,
         reply: oneshot::Sender<Result<HashMap<String, String>>>,
     },
 }
@@ -159,15 +180,12 @@ impl SlotTable {
 
     /// Unbind publishers that are no longer heard (peer-set shrink) or whose
     /// session has already gone away.
-    fn release_unheard(&mut self, peers: &Option<Vec<String>>, pub_users: &HashMap<u64, String>) {
+    fn release_unheard(&mut self, peers: &Peers, pub_users: &HashMap<u64, Arc<str>>) {
         for s in self.slots.iter_mut() {
             let Some((pub_id, _)) = s.src else { continue };
             let heard = match pub_users.get(&pub_id) {
                 None => false, // publisher session gone
-                Some(user) => match peers {
-                    None => true,
-                    Some(list) => list.iter().any(|u| u == user),
-                },
+                Some(user) => hears(peers, user),
             };
             if !heard {
                 s.src = None;
@@ -186,20 +204,38 @@ impl SlotTable {
     }
 }
 
-fn hears(peers: &Option<Vec<String>>, publisher_user: &str) -> bool {
+/// Who a subscriber hears. None = everyone in the room. A set, not a list:
+/// it is consulted for every forwarded packet.
+type Peers = Option<HashSet<String>>;
+
+fn peer_set(peers: Option<Vec<String>>) -> Peers {
+    peers.map(|list| list.into_iter().collect())
+}
+
+fn would_block(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+fn hears(peers: &Peers, publisher_user: &str) -> bool {
     match peers {
         None => true,
-        Some(list) => list.iter().any(|u| u == publisher_user),
+        Some(set) => set.contains(publisher_user),
     }
 }
 
 struct Client {
     id: u64,
-    user_id: String,
-    room: String,
+    // Arc: cloned on every forwarded packet, a refcount bump not a copy.
+    user_id: Arc<str>,
+    room: Arc<str>,
     /// Who this client hears. None = everyone in the room.
-    peers: Option<Vec<String>>,
+    peers: Peers,
     rtc: Rtc,
+    /// When str0m next wants `Input::Timeout` (from its last `Output::Timeout`).
+    next_timeout: Instant,
+    created: Instant,
+    /// Last keyframe request relayed to each of this client's uplinks.
+    last_keyframe_req: HashMap<Mid, Instant>,
     /// Their upstream (publishing) m-lines.
     uplinks: HashMap<Mid, MediaKind>,
     /// Our pre-allocated downstream m-lines toward them.
@@ -208,14 +244,28 @@ struct Client {
     _data_channels: Vec<ChannelId>,
 }
 
+impl Client {
+    fn is(&self, session_id: u64, claims: &Claims) -> bool {
+        self.id == session_id && *self.user_id == *claims.user_id && *self.room == *claims.room
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 
 pub struct Engine {
     socket: UdpSocket,
-    advertised: std::net::SocketAddr,
+    advertised: SocketAddr,
     clients: Vec<Client>,
+    /// Source address -> index in `clients`, so steady-state SRTP finds its
+    /// session in O(1) instead of probing every `Rtc`. Indices shift on
+    /// removal, so any removal clears it; it refills on the next packets.
+    by_addr: HashMap<SocketAddr, usize>,
+    /// One DTLS certificate for every session, generated at startup: the
+    /// fingerprint travels in each answer, and minting a key pair per
+    /// session would stall media forwarding on every join.
+    dtls_cert: DtlsCert,
     next_id: u64,
     cmd_rx: mpsc::Receiver<Cmd>,
     audio_slots: usize,
@@ -225,7 +275,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(
         socket: UdpSocket,
-        advertised: std::net::SocketAddr,
+        advertised: SocketAddr,
         cmd_rx: mpsc::Receiver<Cmd>,
         audio_slots: usize,
         video_slots: usize,
@@ -233,10 +283,16 @@ impl Engine {
         socket
             .set_read_timeout(Some(TICK))
             .context("set_read_timeout")?;
+        let dtls_cert = str0m::crypto::from_feature_flags()
+            .dtls_provider
+            .generate_certificate()
+            .context("generating the DTLS certificate")?;
         Ok(Self {
             socket,
             advertised,
             clients: Vec::new(),
+            by_addr: HashMap::new(),
+            dtls_cert,
             next_id: 1,
             cmd_rx,
             audio_slots,
@@ -277,32 +333,29 @@ impl Engine {
         match cmd {
             Cmd::NewSession {
                 claims,
-                offer_sdp,
+                offer,
                 peers,
                 reply,
             } => {
-                let res = self.accept_session(claims, &offer_sdp, peers);
+                let res = self.accept_session(claims, offer, peers);
                 let _ = reply.send(res);
             }
             Cmd::SetPeers {
                 session_id,
-                user_id,
+                claims,
                 peers,
                 reply,
             } => {
-                let res = self.set_peers(session_id, &user_id, peers);
+                let res = self.set_peers(session_id, &claims, peers);
                 let _ = reply.send(res);
             }
             Cmd::Drop {
                 session_id,
-                user_id,
+                claims,
                 reply,
             } => {
-                let before = self.clients.len();
-                self.clients
-                    .retain(|c| !(c.id == session_id && c.user_id == user_id));
-                if self.clients.len() < before {
-                    self.publisher_gone(session_id);
+                if let Some(idx) = self.clients.iter().position(|c| c.is(session_id, &claims)) {
+                    self.remove_client(idx);
                     let _ = reply.send(Ok(()));
                 } else {
                     let _ = reply.send(Err(anyhow::anyhow!("unknown session")));
@@ -310,16 +363,17 @@ impl Engine {
             }
             Cmd::Slots {
                 session_id,
-                user_id,
+                claims,
                 reply,
             } => {
-                let res = self.slot_bindings(session_id, &user_id);
+                let res = self.slot_bindings(session_id, &claims);
                 let _ = reply.send(res);
             }
-            Cmd::Stats { reply } => {
-                let mut rooms: HashMap<String, usize> = HashMap::new();
-                for c in &self.clients {
-                    *rooms.entry(c.room.clone()).or_default() += 1;
+            Cmd::Stats { room, reply } => {
+                let here = self.clients.iter().filter(|c| *c.room == *room).count();
+                let mut rooms = HashMap::new();
+                if here > 0 {
+                    rooms.insert(room, here);
                 }
                 let _ = reply.send(StatsSnapshot {
                     sessions: self.clients.len(),
@@ -334,36 +388,33 @@ impl Engine {
     fn set_peers(
         &mut self,
         session_id: u64,
-        user_id: &str,
+        claims: &Claims,
         peers: Option<Vec<String>>,
     ) -> Result<()> {
-        let pub_users: HashMap<u64, String> = self
+        let pub_users: HashMap<u64, Arc<str>> = self
             .clients
             .iter()
+            .filter(|c| *c.room == *claims.room)
             .map(|c| (c.id, c.user_id.clone()))
             .collect();
-        let Some(c) = self
-            .clients
-            .iter_mut()
-            .find(|c| c.id == session_id && c.user_id == user_id)
-        else {
+        let Some(c) = self.clients.iter_mut().find(|c| c.is(session_id, claims)) else {
             return Err(anyhow::anyhow!("unknown session"));
         };
-        c.peers = peers;
+        c.peers = peer_set(peers);
         c.slots.release_unheard(&c.peers, &pub_users);
         Ok(())
     }
 
-    fn slot_bindings(&self, session_id: u64, user_id: &str) -> Result<HashMap<String, String>> {
+    fn slot_bindings(&self, session_id: u64, claims: &Claims) -> Result<HashMap<String, String>> {
         let idx = self
             .clients
             .iter()
-            .position(|c| c.id == session_id && c.user_id == user_id)
+            .position(|c| c.is(session_id, claims))
             .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
         let mut map = HashMap::new();
         for (mid, pub_id) in self.clients[idx].slots.bindings() {
             if let Some(p) = self.clients.iter().find(|c| c.id == pub_id) {
-                map.insert(mid.to_string(), p.user_id.clone());
+                map.insert(mid.to_string(), p.user_id.to_string());
             }
         }
         Ok(map)
@@ -372,29 +423,28 @@ impl Engine {
     fn accept_session(
         &mut self,
         claims: Claims,
-        offer_sdp: &str,
+        offer: SdpOffer,
         peers: Option<Vec<String>>,
     ) -> Result<NewSession> {
         // One session per (user, room): a reconnect replaces the old leg.
         if let Some(old) = self
             .clients
             .iter()
-            .position(|c| c.user_id == claims.user_id && c.room == claims.room)
+            .position(|c| *c.user_id == *claims.user_id && *c.room == *claims.room)
         {
-            let gone = self.clients.remove(old).id;
-            self.publisher_gone(gone);
+            self.remove_client(old);
         }
 
+        let now = Instant::now();
         let mut rtc = Rtc::builder()
             // ICE-lite: we are the reachable side; we only answer STUN checks.
             .set_ice_lite(true)
-            .build(Instant::now());
+            .set_dtls_cert(self.dtls_cert.clone())
+            .build(now);
         let candidate = Candidate::host(self.advertised, Protocol::Udp)
             .map_err(|e| anyhow::anyhow!("host candidate: {e}"))?;
         rtc.add_local_candidate(candidate);
 
-        let offer =
-            SdpOffer::from_sdp_string(offer_sdp).map_err(|e| anyhow::anyhow!("bad offer: {e}"))?;
         let answer: SdpAnswer = rtc
             .sdp_api()
             .accept_offer(offer)
@@ -405,10 +455,13 @@ impl Engine {
         tracing::info!(session = id, user = %claims.user_id, room = %claims.room, "session created");
         self.clients.push(Client {
             id,
-            user_id: claims.user_id,
-            room: claims.room,
-            peers,
+            user_id: claims.user_id.into(),
+            room: claims.room.into(),
+            peers: peer_set(peers),
             rtc,
+            next_timeout: now,
+            created: now,
+            last_keyframe_req: HashMap::new(),
             uplinks: HashMap::new(),
             slots: SlotTable::default(),
             connected: false,
@@ -423,37 +476,40 @@ impl Engine {
 
     // ---- media plane ------------------------------------------------------
 
-    /// Poll every client until all return Timeout, forwarding media between
-    /// them. Two passes per event to satisfy the borrow checker: collect from
-    /// one client, then distribute to the others.
+    /// Poll every client until it returns Timeout, forwarding media between
+    /// them. Forwarding writes into OTHER clients, possibly ones already
+    /// polled this round, so any event triggers another round.
     fn drive_clients(&mut self) {
-        let now = Instant::now();
-        // Forwarding work discovered while polling: (publisher idx, data).
         loop {
+            let now = Instant::now();
             let mut progressed = false;
             for i in 0..self.clients.len() {
-                match self.clients[i].rtc.poll_output() {
-                    Ok(Output::Timeout(_)) => continue,
-                    Ok(Output::Transmit(t)) => {
-                        if let Err(e) = self.socket.send_to(&t.contents, t.destination) {
-                            tracing::debug!("udp send_to {}: {}", t.destination, e);
+                // str0m's contract: feed time only once its deadline is due.
+                if self.clients[i].next_timeout <= now {
+                    let _ = self.clients[i].rtc.handle_input(Input::Timeout(now));
+                }
+                loop {
+                    match self.clients[i].rtc.poll_output() {
+                        Ok(Output::Timeout(t)) => {
+                            self.clients[i].next_timeout = t;
+                            break;
                         }
-                        progressed = true;
-                    }
-                    Ok(Output::Event(event)) => {
-                        self.handle_event(i, event, now);
-                        progressed = true;
-                    }
-                    Err(e) => {
-                        tracing::warn!(session = self.clients[i].id, "rtc error: {e}");
-                        self.clients[i].rtc.disconnect();
-                        progressed = true;
+                        Ok(Output::Transmit(t)) => {
+                            if let Err(e) = self.socket.send_to(&t.contents, t.destination) {
+                                tracing::debug!("udp send_to {}: {}", t.destination, e);
+                            }
+                        }
+                        Ok(Output::Event(event)) => {
+                            self.handle_event(i, event, now);
+                            progressed = true;
+                        }
+                        Err(e) => {
+                            tracing::warn!(session = self.clients[i].id, "rtc error: {e}");
+                            self.clients[i].rtc.disconnect();
+                            break;
+                        }
                     }
                 }
-            }
-            // feed wall-clock time so timers (DTLS, RTCP, stats) advance
-            for c in self.clients.iter_mut() {
-                let _ = c.rtc.handle_input(Input::Timeout(Instant::now()));
             }
             if !progressed {
                 break;
@@ -516,7 +572,7 @@ impl Engine {
     fn forward(&mut self, from_idx: usize, data: MediaData, now: Instant) {
         let (from_id, from_user, from_room) = {
             let c = &self.clients[from_idx];
-            (c.id, c.user_id.clone(), c.room.clone())
+            (c.id, Arc::clone(&c.user_id), Arc::clone(&c.room))
         };
         let kind = match self.clients[from_idx].uplinks.get(&data.mid) {
             Some(k) => *k,
@@ -530,7 +586,7 @@ impl Engine {
             }
             {
                 let sub = &self.clients[i];
-                if !sub.connected || sub.room != from_room || !hears(&sub.peers, &from_user) {
+                if !sub.connected || *sub.room != *from_room || !hears(&sub.peers, &from_user) {
                     continue;
                 }
             }
@@ -565,6 +621,13 @@ impl Engine {
         let Some(p) = self.clients.iter_mut().find(|c| c.id == publisher_id) else {
             return;
         };
+        let now = Instant::now();
+        if let Some(last) = p.last_keyframe_req.get(&mid) {
+            if now.duration_since(*last) < KEYFRAME_MIN_INTERVAL {
+                return;
+            }
+        }
+        p.last_keyframe_req.insert(mid, now);
         if let Some(mut writer) = p.rtc.writer(mid) {
             if let Err(e) = writer.request_keyframe(None, kind) {
                 tracing::debug!(session = publisher_id, "request_keyframe: {e}");
@@ -574,61 +637,94 @@ impl Engine {
 
     // ---- socket -----------------------------------------------------------
 
+    /// Wait up to TICK for one datagram, then drain what else is already
+    /// queued without blocking, at most READ_BUDGET in all.
     fn read_socket(&mut self, buf: &mut [u8]) {
-        loop {
+        match self.socket.recv_from(buf) {
+            Ok((n, source)) => self.handle_datagram(&buf[..n], source),
+            Err(e) if would_block(&e) => return,
+            Err(e) => {
+                tracing::warn!("udp recv: {e}");
+                return;
+            }
+        }
+        if let Err(e) = self.socket.set_nonblocking(true) {
+            tracing::warn!("udp set_nonblocking: {e}");
+            return;
+        }
+        for _ in 1..READ_BUDGET {
             match self.socket.recv_from(buf) {
-                Ok((n, source)) => {
-                    let Ok(contents) = buf[..n].try_into() else {
-                        continue;
-                    };
-                    let input = Input::Receive(
-                        Instant::now(),
-                        Receive {
-                            proto: Protocol::Udp,
-                            source,
-                            destination: self.advertised,
-                            contents,
-                        },
-                    );
-                    // str0m demuxes: ICE by STUN ufrag, SRTP by known source.
-                    if let Some(client) = self.clients.iter_mut().find(|c| c.rtc.accepts(&input)) {
-                        if let Err(e) = client.rtc.handle_input(input) {
-                            tracing::debug!(session = client.id, "handle_input: {e}");
-                        }
-                    } else {
-                        tracing::trace!("datagram from unknown source {source}");
-                    }
-                    // keep draining until WouldBlock so one slow tick can't
-                    // back the socket buffer up
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                    return;
-                }
+                Ok((n, source)) => self.handle_datagram(&buf[..n], source),
+                Err(e) if would_block(&e) => break,
                 Err(e) => {
                     tracing::warn!("udp recv: {e}");
-                    return;
+                    break;
                 }
             }
+        }
+        if let Err(e) = self.socket.set_nonblocking(false) {
+            tracing::warn!("udp set_nonblocking: {e}");
+        }
+    }
+
+    fn handle_datagram(&mut self, datagram: &[u8], source: SocketAddr) {
+        let Ok(contents) = datagram.try_into() else {
+            return;
+        };
+        let input = Input::Receive(
+            Instant::now(),
+            Receive {
+                proto: Protocol::Udp,
+                source,
+                destination: self.advertised,
+                contents,
+            },
+        );
+        // str0m demuxes: ICE by STUN ufrag, SRTP by known source. Try the
+        // session last seen at this address before probing all of them.
+        let cached = self
+            .by_addr
+            .get(&source)
+            .copied()
+            .filter(|&i| i < self.clients.len() && self.clients[i].rtc.accepts(&input));
+        let idx = cached.or_else(|| {
+            let i = self.clients.iter().position(|c| c.rtc.accepts(&input))?;
+            self.by_addr.insert(source, i);
+            Some(i)
+        });
+        let Some(idx) = idx else {
+            tracing::trace!("datagram from unknown source {source}");
+            return;
+        };
+        let client = &mut self.clients[idx];
+        if let Err(e) = client.rtc.handle_input(input) {
+            tracing::debug!(session = client.id, "handle_input: {e}");
         }
     }
 
     // ---- lifecycle --------------------------------------------------------
 
     fn reap_dead(&mut self) {
-        let dead: Vec<u64> = self
-            .clients
-            .iter()
-            .filter(|c| !c.rtc.is_alive())
-            .map(|c| c.id)
-            .collect();
-        if dead.is_empty() {
-            return;
+        let now = Instant::now();
+        for c in self.clients.iter_mut() {
+            if !c.connected && c.rtc.is_alive() && now.duration_since(c.created) > CONNECT_DEADLINE
+            {
+                tracing::info!(session = c.id, "never connected, dropping");
+                c.rtc.disconnect();
+            }
         }
-        self.clients.retain(|c| c.rtc.is_alive());
-        for id in dead {
-            tracing::info!(session = id, "session ended");
-            self.publisher_gone(id);
+        while let Some(idx) = self.clients.iter().position(|c| !c.rtc.is_alive()) {
+            tracing::info!(session = self.clients[idx].id, "session ended");
+            self.remove_client(idx);
         }
+    }
+
+    /// The single removal path: keeps the address cache and every other
+    /// subscriber's slot table consistent.
+    fn remove_client(&mut self, idx: usize) {
+        let id = self.clients.remove(idx).id;
+        self.by_addr.clear();
+        self.publisher_gone(id);
     }
 
     fn publisher_gone(&mut self, publisher_id: u64) {
@@ -665,7 +761,7 @@ mod tests {
 
     #[test]
     fn hears_only_listed_peers() {
-        let peers = Some(vec!["a".into(), "b".into()]);
+        let peers = peer_set(Some(vec!["a".into(), "b".into()]));
         assert!(hears(&peers, "a"));
         assert!(hears(&peers, "b"));
         assert!(!hears(&peers, "c"));
@@ -741,9 +837,9 @@ mod tests {
         t.slot_for((1, mid("a")), MediaKind::Audio, now).unwrap();
         t.slot_for((2, mid("b")), MediaKind::Audio, now).unwrap();
         let mut users = HashMap::new();
-        users.insert(1, "alice".into());
-        users.insert(2, "bob".into());
-        let peers = Some(vec!["alice".into()]);
+        users.insert(1, Arc::from("alice"));
+        users.insert(2, Arc::from("bob"));
+        let peers = peer_set(Some(vec!["alice".into()]));
         t.release_unheard(&peers, &users);
         let remaining: Vec<_> = t.bindings().map(|(_, id)| id).collect();
         assert_eq!(remaining, vec![1]);
@@ -758,6 +854,57 @@ mod tests {
         let users = HashMap::new(); // session 99 no longer present
         t.release_unheard(&None, &users);
         assert!(t.slots.iter().all(|s| s.src.is_none()));
+    }
+
+    /// Media arriving more often than TICK must not keep the loop inside
+    /// read_socket: commands (and forwarding) still get served.
+    #[test]
+    fn steady_udp_traffic_does_not_starve_the_loop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let engine = Engine::new(socket, addr, cmd_rx, 8, 4).unwrap();
+        let media = std::thread::spawn(move || engine.run());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flood = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = tx.send_to(&[0x80; 100], addr); // RTP-looking junk
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100)); // let the flood settle in
+
+        let (reply, mut rx) = oneshot::channel();
+        cmd_tx
+            .blocking_send(Cmd::Stats {
+                room: "r".into(),
+                reply,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let answered = loop {
+            match rx.try_recv() {
+                Ok(_) => break true,
+                Err(_) if Instant::now() > deadline => break false,
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+
+        stop.store(true, Ordering::Relaxed);
+        flood.join().unwrap();
+        drop(cmd_tx);
+        media.join().unwrap();
+        assert!(
+            answered,
+            "engine never drained its command queue under load"
+        );
     }
 
     #[test]

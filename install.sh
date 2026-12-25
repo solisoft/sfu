@@ -92,20 +92,24 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 echo "Downloading ${DOWNLOAD_URL} ..."
 fetch "$DOWNLOAD_URL" > "${TMP_DIR}/${TARBALL}"
 
-# verify the published sha256 when a checksum tool is available
-EXPECTED=$(fetch "${DOWNLOAD_URL}.sha256" 2>/dev/null || true)
-if [ -n "$EXPECTED" ]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL=$(sha256sum "${TMP_DIR}/${TARBALL}" | awk '{print $1}')
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL=$(shasum -a 256 "${TMP_DIR}/${TARBALL}" | awk '{print $1}')
-  else
-    ACTUAL=""
-  fi
-  if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
-    echo "Error: checksum mismatch (expected ${EXPECTED}, got ${ACTUAL})"
-    exit 1
-  fi
+# verify the published sha256: every release ships one, so a missing or
+# mismatching checksum aborts rather than installing an unverified binary
+EXPECTED=$(fetch "${DOWNLOAD_URL}.sha256" 2>/dev/null | awk '{print $1}' || true)
+if [ -z "$EXPECTED" ]; then
+  echo "Error: could not fetch ${DOWNLOAD_URL}.sha256 - refusing to install unverified"
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL=$(sha256sum "${TMP_DIR}/${TARBALL}" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL=$(shasum -a 256 "${TMP_DIR}/${TARBALL}" | awk '{print $1}')
+else
+  echo "Error: sha256sum or shasum is required to verify the download"
+  exit 1
+fi
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "Error: checksum mismatch (expected ${EXPECTED}, got ${ACTUAL})"
+  exit 1
 fi
 
 tar xzf "${TMP_DIR}/${TARBALL}" -C "$TMP_DIR"
@@ -130,4 +134,4 @@ case ":${PATH}:" in
     ;;
 esac
 
-echo "Done. Try: ${BIN} --help  (or: ${BIN} mint-token <user> <room>)"
+echo "Done. Try: ${BIN} mint-token <user> <room>  (needs SOLI_SFU_SECRET)"
