@@ -54,6 +54,7 @@
     const AUDIO_SLOTS = 8, VIDEO_SLOTS = 4;
 
     let pc = null, sessionId = null, camTransceiver = null;
+    let captured = [];   // local tracks: stopped on leave, or the mic stays on
 
     function token() {
       const t = $('token').value.trim();
@@ -76,12 +77,15 @@
           const v = document.createElement('video');
           v.autoplay = true; v.playsInline = true; v.muted = true;
           v.srcObject = new MediaStream([ev.track]);
-          $('remotes').appendChild(v);
+          // every slot fires ontrack at setup: show a tile only while it plays
+          ev.track.onunmute = () => $('remotes').appendChild(v);
+          ev.track.onmute = () => v.remove();
         }
       };
 
       // Upstream: mic now, cam slot reserved (sendonly, replaced on "Cam on").
       const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+      captured.push(...mic.getTracks());
       pc.addTransceiver(mic.getAudioTracks()[0], { direction: 'sendonly' });
       camTransceiver = pc.addTransceiver('video', { direction: 'sendonly' });
 
@@ -98,7 +102,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: token(), sdp_offer: offer.sdp })
       });
-      if (!res.ok) { log('join failed: ' + res.status + ' ' + await res.text()); return; }
+      if (!res.ok) throw new Error('join failed: ' + res.status + ' ' + await res.text());
       const body = await res.json();
       sessionId = body.session_id;
       await pc.setRemoteDescription({ type: 'answer', sdp: body.sdp_answer });
@@ -108,7 +112,14 @@
 
     async function camOn() {
       const cam = await navigator.mediaDevices.getUserMedia({ video: { width: 640 } });
+      captured.push(...cam.getTracks());
       await camTransceiver.sender.replaceTrack(cam.getVideoTracks()[0]);
+      // the SFU has no congestion control: cap what we send
+      const params = camTransceiver.sender.getParameters();
+      if (params.encodings.length) {
+        params.encodings[0].maxBitrate = 600_000;
+        await camTransceiver.sender.setParameters(params);
+      }
       log('cam on');
       $('cam').disabled = true;
     }
@@ -117,20 +128,24 @@
       if (sessionId !== null) {
         await fetch($('control').value + '/v1/sessions/' + sessionId, {
           method: 'DELETE',
+          keepalive: true,   // survives the tab being closed
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ token: token() })
         }).catch(() => {});
       }
+      captured.forEach(t => t.stop());
+      captured = [];
+      $('remotes').replaceChildren();
       if (pc) pc.close();
       pc = null; sessionId = null;
       $('join').disabled = false; $('leave').disabled = true; $('cam').disabled = true;
       log('left');
     }
 
-    $('join').onclick = () => join().catch(e => log('error: ' + e));
+    $('join').onclick = () => join().catch(e => { log('error: ' + e); leave(); });
     $('cam').onclick = () => camOn().catch(e => log('error: ' + e));
     $('leave').onclick = () => leave();
-    addEventListener('pagehide', () => { if (sessionId !== null) navigator.sendBeacon && leave(); });
+    addEventListener('pagehide', () => { if (sessionId !== null) leave(); });
   </script>
 </body>
 </html>

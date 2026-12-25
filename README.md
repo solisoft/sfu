@@ -16,6 +16,9 @@ browser ──UDP, direct────────▶ media engine (str0m, :3478)
   No TURN needed for the common case.
 * **No transcoding, no simulcast, no BWE** - v1 forwards packets, period.
   Cap your bitrates client-side.
+* **Slots behave like one stream.** When a slot changes hands the viewer's
+  timestamps carry on, and video resumes on a keyframe of the new speaker, so
+  a decoder never paints one person's frames over another's.
 * **Group-scoped forwarding.** Each session carries a `peers` list (the
   user_ids it should hear - bonfire's proximity group). Media fans out only
   inside the group, never to the whole room.
@@ -38,6 +41,13 @@ SOLI_SFU_SECRET=... cargo run --release -- sfu.toml
 
 Open UDP `udp_port` in the firewall (default 3478). Front `control_addr`
 with soli-proxy for TLS; never proxy the UDP port.
+
+All media shares one socket, so the server asks for 4 MiB UDP buffers and warns
+at startup if the kernel grants less. To allow them:
+`sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304`.
+
+If the media thread ever dies the process exits with an error, so run it under
+something that restarts it (`Restart=on-failure`, `--restart on-failure`).
 
 ## Control API
 

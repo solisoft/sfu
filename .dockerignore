@@ -1,0 +1,6 @@
+# Only what the Dockerfile copies: target/ alone is gigabytes of context.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!config.example.toml

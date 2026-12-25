@@ -78,6 +78,59 @@ impl Config {
                  or enable allow_unauthenticated for local dev"
             );
         }
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Refuse what would start fine and then never carry a single call.
+    fn validate(&self) -> Result<()> {
+        if self.public_ip.is_unspecified() || self.public_ip.is_multicast() {
+            anyhow::bail!(
+                "public_ip is {}: it goes into every answer, so it must be the one \
+                 address browsers reach this machine at",
+                self.public_ip
+            );
+        }
+        if self.udp_port == 0 {
+            anyhow::bail!("udp_port must be a fixed port, not 0");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_configs_parse_and_validate() {
+        for raw in [
+            include_str!("../config.example.toml"),
+            include_str!("../dev.toml"),
+        ] {
+            let cfg: Config = toml::from_str(raw).unwrap();
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_addresses_no_browser_can_reach() {
+        for ip in ["0.0.0.0", "::", "224.0.0.1"] {
+            let cfg = Config {
+                public_ip: ip.parse().unwrap(),
+                ..Config::default()
+            };
+            assert!(cfg.validate().is_err(), "{ip} accepted");
+        }
+        let cfg = Config {
+            udp_port: 0,
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn a_misspelt_key_is_an_error() {
+        assert!(toml::from_str::<Config>("pubic_ip = \"203.0.113.7\"").is_err());
     }
 }

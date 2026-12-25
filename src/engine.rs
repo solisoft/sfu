@@ -31,11 +31,11 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer};
-use str0m::channel::ChannelId;
 use str0m::crypto::dtls::DtlsCert;
-use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, Mid};
+use str0m::format::CodecExtra;
+use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcError};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 
@@ -54,6 +54,14 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(30);
 /// Minimum spacing of keyframe requests relayed to one publisher track, so
 /// a subscriber spamming PLI cannot make the whole group eat keyframes.
 const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
+/// Audio packets str0m holds back waiting for a missing one. Opus is not
+/// retransmitted, so waiting (15 packets by default, 300 ms) only turns one
+/// lost packet into an audible hole; the listener's jitter buffer reorders
+/// and conceals far better than we can.
+const AUDIO_REORDER: usize = 0;
+/// Upper bound on clock feeds per session per turn. str0m packetizes one
+/// queued frame per feed and queues at most ~100.
+const MAX_FEEDS: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Control-plane commands
@@ -122,6 +130,47 @@ struct Slot {
     /// (publisher session id, publisher's upstream mid) currently mapped here.
     src: Option<(u64, Mid)>,
     last_data: Instant,
+    /// Video only: nothing is forwarded until the next keyframe. The viewer's
+    /// decoder still holds the previous publisher's picture (or a frame we
+    /// lost), and would draw this one's deltas on top of it.
+    needs_keyframe: bool,
+    clock: SlotClock,
+}
+
+/// Keeps a slot's outgoing RTP timestamps continuous across publishers.
+///
+/// Every publisher starts its RTP clock at a random value, but the viewer sees
+/// a slot as ONE stream. On a new binding the outgoing clock carries on from
+/// where it was, advanced by the time that really passed.
+#[derive(Clone, Copy, Debug, Default)]
+struct SlotClock {
+    /// Added (wrapping) to the publisher's timestamps.
+    offset: u64,
+    /// Highest timestamp sent, and when.
+    last: Option<(u64, Instant)>,
+    rebind: bool,
+}
+
+impl SlotClock {
+    fn map(&mut self, time: MediaTime, now: Instant) -> MediaTime {
+        if std::mem::take(&mut self.rebind) {
+            if let Some((last, at)) = self.last {
+                let rate = u128::from(time.denom());
+                let elapsed = now.duration_since(at).as_micros() * rate / 1_000_000;
+                let resume = last.wrapping_add((elapsed as u64).max(1));
+                self.offset = resume.wrapping_sub(time.numer());
+            }
+        }
+        let out = time.numer().wrapping_add(self.offset);
+        // audio may be a little out of order: only ever move forward
+        if self
+            .last
+            .is_none_or(|(last, _)| (out.wrapping_sub(last) as i64) > 0)
+        {
+            self.last = Some((out, now));
+        }
+        MediaTime::new(out, time.frequency())
+    }
 }
 
 /// Downstream slot table for a subscriber. Extracted so binding / release
@@ -138,6 +187,8 @@ impl SlotTable {
             kind,
             src: None,
             last_data: now,
+            needs_keyframe: false,
+            clock: SlotClock::default(),
         });
     }
 
@@ -146,15 +197,13 @@ impl SlotTable {
     }
 
     /// Find the slot currently bound to `(publisher, mid)`, or bind a free /
-    /// stealable one. Returns `(slot_mid, newly_bound)`.
-    fn slot_for(&mut self, src: (u64, Mid), kind: MediaKind, now: Instant) -> Option<(Mid, bool)> {
-        if let Some(s) = self
-            .slots
-            .iter_mut()
-            .find(|s| s.kind == kind && s.src == Some(src))
-        {
+    /// stealable one.
+    fn slot_for(&mut self, src: (u64, Mid), kind: MediaKind, now: Instant) -> Option<&mut Slot> {
+        let bound = |s: &Slot| s.kind == kind && s.src == Some(src);
+        if let Some(i) = self.slots.iter().position(bound) {
+            let s = &mut self.slots[i];
             s.last_data = now;
-            return Some((s.mid, false));
+            return Some(s);
         }
         // free slot first, otherwise steal the longest-idle one past SLOT_IDLE_STEAL
         let candidate = self
@@ -164,9 +213,12 @@ impl SlotTable {
             .filter(|s| s.src.is_none() || now.duration_since(s.last_data) > SLOT_IDLE_STEAL)
             .min_by_key(|s| (s.src.is_some(), s.last_data));
         let s = candidate?;
+        tracing::debug!(slot = %s.mid, publisher = src.0, ?kind, "slot bound");
         s.src = Some(src);
         s.last_data = now;
-        Some((s.mid, true))
+        s.needs_keyframe = kind == MediaKind::Video;
+        s.clock.rebind = true;
+        Some(s)
     }
 
     /// Unbind every slot fed by a departed publisher session.
@@ -233,6 +285,10 @@ struct Client {
     rtc: Rtc,
     /// When str0m next wants `Input::Timeout` (from its last `Output::Timeout`).
     next_timeout: Instant,
+    /// Touched since it was last polled (input, a written frame, a keyframe
+    /// request). An untouched session has no output before `next_timeout`, so
+    /// one speaker's packet does not cost a poll of every session on the box.
+    dirty: bool,
     created: Instant,
     /// Last keyframe request relayed to each of this client's uplinks.
     last_keyframe_req: HashMap<Mid, Instant>,
@@ -241,7 +297,6 @@ struct Client {
     /// Our pre-allocated downstream m-lines toward them.
     slots: SlotTable,
     connected: bool,
-    _data_channels: Vec<ChannelId>,
 }
 
 impl Client {
@@ -258,9 +313,8 @@ pub struct Engine {
     socket: UdpSocket,
     advertised: SocketAddr,
     clients: Vec<Client>,
-    /// Source address -> index in `clients`, so steady-state SRTP finds its
-    /// session in O(1) instead of probing every `Rtc`. Indices shift on
-    /// removal, so any removal clears it; it refills on the next packets.
+    /// Source address -> index in `clients`, learned from ICE checks: every
+    /// path a browser has proved to be its own, not only the nominated one.
     by_addr: HashMap<SocketAddr, usize>,
     /// One DTLS certificate for every session, generated at startup: the
     /// fingerprint travels in each answer, and minting a key pair per
@@ -426,20 +480,12 @@ impl Engine {
         offer: SdpOffer,
         peers: Option<Vec<String>>,
     ) -> Result<NewSession> {
-        // One session per (user, room): a reconnect replaces the old leg.
-        if let Some(old) = self
-            .clients
-            .iter()
-            .position(|c| *c.user_id == *claims.user_id && *c.room == *claims.room)
-        {
-            self.remove_client(old);
-        }
-
         let now = Instant::now();
         let mut rtc = Rtc::builder()
             // ICE-lite: we are the reachable side; we only answer STUN checks.
             .set_ice_lite(true)
             .set_dtls_cert(self.dtls_cert.clone())
+            .set_reordering_size_audio(AUDIO_REORDER)
             .build(now);
         let candidate = Candidate::host(self.advertised, Protocol::Udp)
             .map_err(|e| anyhow::anyhow!("host candidate: {e}"))?;
@@ -449,6 +495,17 @@ impl Engine {
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| anyhow::anyhow!("accept_offer: {e}"))?;
+
+        // One session per (user, room): a reconnect replaces the old leg, but
+        // only now that the new offer is good. A bad one must not hang up a
+        // live call.
+        if let Some(old) = self
+            .clients
+            .iter()
+            .position(|c| *c.user_id == *claims.user_id && *c.room == *claims.room)
+        {
+            self.remove_client(old);
+        }
 
         let id = self.next_id;
         self.next_id += 1;
@@ -460,12 +517,12 @@ impl Engine {
             peers: peer_set(peers),
             rtc,
             next_timeout: now,
+            dirty: true,
             created: now,
             last_keyframe_req: HashMap::new(),
             uplinks: HashMap::new(),
             slots: SlotTable::default(),
             connected: false,
-            _data_channels: Vec::new(),
         });
 
         Ok(NewSession {
@@ -476,45 +533,71 @@ impl Engine {
 
     // ---- media plane ------------------------------------------------------
 
-    /// Poll every client until it returns Timeout, forwarding media between
-    /// them. Forwarding writes into OTHER clients, possibly ones already
-    /// polled this round, so any event triggers another round.
+    /// Drive every session that was touched or whose deadline is due, until
+    /// none has output left. Forwarding touches OTHER sessions, possibly ones
+    /// already driven this round, hence the outer loop.
     fn drive_clients(&mut self) {
         loop {
             let now = Instant::now();
             let mut progressed = false;
             for i in 0..self.clients.len() {
-                // str0m's contract: feed time only once its deadline is due.
-                if self.clients[i].next_timeout <= now {
-                    let _ = self.clients[i].rtc.handle_input(Input::Timeout(now));
-                }
-                loop {
-                    match self.clients[i].rtc.poll_output() {
-                        Ok(Output::Timeout(t)) => {
-                            self.clients[i].next_timeout = t;
-                            break;
-                        }
-                        Ok(Output::Transmit(t)) => {
-                            if let Err(e) = self.socket.send_to(&t.contents, t.destination) {
-                                tracing::debug!("udp send_to {}: {}", t.destination, e);
-                            }
-                        }
-                        Ok(Output::Event(event)) => {
-                            self.handle_event(i, event, now);
-                            progressed = true;
-                        }
-                        Err(e) => {
-                            tracing::warn!(session = self.clients[i].id, "rtc error: {e}");
-                            self.clients[i].rtc.disconnect();
-                            break;
-                        }
-                    }
+                if self.clients[i].dirty || self.clients[i].next_timeout <= now {
+                    self.drive_client(i, now);
+                    progressed = true;
                 }
             }
             if !progressed {
                 break;
             }
         }
+    }
+
+    /// Poll one session until it only wants to be woken later. str0m turns a
+    /// written frame into packets when it is next fed the clock, and signals
+    /// that with a deadline already in the past: feed it right here, or the
+    /// frame sits until some later turn of the loop.
+    fn drive_client(&mut self, i: usize, now: Instant) {
+        self.clients[i].dirty = false;
+        let mut feeds = 0;
+        loop {
+            match self.clients[i].rtc.poll_output() {
+                Ok(Output::Timeout(t)) => {
+                    self.clients[i].next_timeout = t;
+                    if t > now {
+                        return;
+                    }
+                    if feeds == MAX_FEEDS {
+                        // never seen; better a late packet than a stuck thread
+                        self.clients[i].next_timeout = now + TICK;
+                        return;
+                    }
+                    feeds += 1;
+                    if let Err(e) = self.clients[i].rtc.handle_input(Input::Timeout(now)) {
+                        self.fail_client(i, &e);
+                        return;
+                    }
+                }
+                Ok(Output::Transmit(t)) => {
+                    if let Err(e) = self.socket.send_to(&t.contents, t.destination) {
+                        tracing::debug!("udp send_to {}: {}", t.destination, e);
+                    }
+                }
+                Ok(Output::Event(event)) => self.handle_event(i, event, now),
+                Err(e) => {
+                    self.fail_client(i, &e);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// An `Rtc` that returned an error is unusable: hang up, reap_dead() will
+    /// remove it at the end of this turn.
+    fn fail_client(&mut self, i: usize, error: &RtcError) {
+        let c = &mut self.clients[i];
+        tracing::warn!(session = c.id, "rtc error: {error}");
+        c.rtc.disconnect();
+        c.next_timeout = Instant::now() + TICK;
     }
 
     fn handle_event(&mut self, idx: usize, event: Event, now: Instant) {
@@ -579,38 +662,52 @@ impl Engine {
             None => return, // data on a non-uplink mid: ignore
         };
 
+        // A codec str0m cannot inspect gives no keyframe hint: never gate it.
+        let gated = kind == MediaKind::Video && !matches!(data.codec_extra, CodecExtra::None);
+        let keyframe = !gated || data.is_keyframe();
+        // A hole upstream is invisible downstream (we number packets anew), so
+        // viewers cannot ask for the repair themselves.
+        let broken = gated && !data.contiguous && !keyframe;
+
         let mut want_keyframe = false;
-        for i in 0..self.clients.len() {
-            if i == from_idx {
+        for sub in self.clients.iter_mut() {
+            if sub.id == from_id
+                || !sub.connected
+                || *sub.room != *from_room
+                || !hears(&sub.peers, &from_user)
+            {
                 continue;
             }
-            {
-                let sub = &self.clients[i];
-                if !sub.connected || *sub.room != *from_room || !hears(&sub.peers, &from_user) {
-                    continue;
-                }
-            }
-            let Some((slot_mid, newly_bound)) =
-                self.clients[i]
-                    .slots
-                    .slot_for((from_id, data.mid), kind, now)
-            else {
+            let Some(slot) = sub.slots.slot_for((from_id, data.mid), kind, now) else {
                 continue; // no slot available - drop for this subscriber
             };
-            // freshly bound video slots need a keyframe to start decoding
-            if newly_bound && kind == MediaKind::Video {
+            slot.needs_keyframe = (slot.needs_keyframe || broken) && !keyframe;
+            if slot.needs_keyframe {
                 want_keyframe = true;
+                continue;
             }
-            let sub = &mut self.clients[i];
-            let Some(writer) = sub.rtc.writer(slot_mid) else {
+            let time = slot.clock.map(data.time, now);
+            let Some(mut writer) = sub.rtc.writer(slot.mid) else {
                 continue;
             };
             let Some(pt) = writer.match_params(data.params) else {
                 continue; // no compatible codec on this slot
             };
-            if let Err(e) = writer.write(pt, data.network_time, data.time, data.data.clone()) {
+            // What the packets said besides the payload: which way up a phone
+            // holds its camera, how loud this frame is, where speech resumes.
+            if let Some(orientation) = data.ext_vals.video_orientation {
+                writer = writer.video_orientation(orientation);
+            }
+            if let Some(level) = data.ext_vals.audio_level {
+                writer = writer.audio_level(level, data.ext_vals.voice_activity.unwrap_or(false));
+            }
+            if data.audio_start_of_talk_spurt {
+                writer = writer.start_of_talkspurt(true);
+            }
+            if let Err(e) = writer.write(pt, data.network_time, time, data.data.clone()) {
                 tracing::debug!(session = sub.id, "write: {e}");
             }
+            sub.dirty = true;
         }
         if want_keyframe {
             self.request_keyframe(from_id, data.mid, KeyframeRequestKind::Pli);
@@ -627,7 +724,9 @@ impl Engine {
                 return;
             }
         }
+        tracing::debug!(session = publisher_id, %mid, "requesting a keyframe");
         p.last_keyframe_req.insert(mid, now);
+        p.dirty = true;
         if let Some(mut writer) = p.rtc.writer(mid) {
             if let Err(e) = writer.request_keyframe(None, kind) {
                 tracing::debug!(session = publisher_id, "request_keyframe: {e}");
@@ -680,23 +779,30 @@ impl Engine {
                 contents,
             },
         );
-        // str0m demuxes: ICE by STUN ufrag, SRTP by known source. Try the
-        // session last seen at this address before probing all of them.
-        let cached = self
-            .by_addr
-            .get(&source)
-            .copied()
-            .filter(|&i| i < self.clients.len() && self.clients[i].rtc.accepts(&input));
-        let idx = cached.or_else(|| {
-            let i = self.clients.iter().position(|c| c.rtc.accepts(&input))?;
-            self.by_addr.insert(source, i);
-            Some(i)
-        });
+        // An ICE check names its session and is signed with that session's
+        // password, so it settles who is at `source`. DTLS and SRTP follow the
+        // address (and are authenticated on their own). `Rtc::accepts` is not
+        // enough for those: it knows the nominated path only, while a browser
+        // with several interfaces may send media over another one it checked.
+        let known = self.by_addr.get(&source).copied();
+        let is_stun = datagram[0] < 2;
+        let idx = if is_stun {
+            let owner = known
+                .filter(|&i| self.clients[i].rtc.accepts(&input))
+                .or_else(|| self.clients.iter().position(|c| c.rtc.accepts(&input)));
+            if let Some(i) = owner {
+                self.by_addr.insert(source, i);
+            }
+            owner
+        } else {
+            known
+        };
         let Some(idx) = idx else {
             tracing::trace!("datagram from unknown source {source}");
             return;
         };
         let client = &mut self.clients[idx];
+        client.dirty = true;
         if let Err(e) = client.rtc.handle_input(input) {
             tracing::debug!(session = client.id, "handle_input: {e}");
         }
@@ -723,7 +829,10 @@ impl Engine {
     /// subscriber's slot table consistent.
     fn remove_client(&mut self, idx: usize) {
         let id = self.clients.remove(idx).id;
-        self.by_addr.clear();
+        self.by_addr.retain(|_, i| *i != idx);
+        for i in self.by_addr.values_mut().filter(|i| **i > idx) {
+            *i -= 1;
+        }
         self.publisher_gone(id);
     }
 
@@ -772,10 +881,8 @@ mod tests {
         let now = Instant::now();
         let mut t = table_with(MediaKind::Audio, 2, now);
         let src = (1, mid("up"));
-        let (s1, new1) = t.slot_for(src, MediaKind::Audio, now).unwrap();
-        let (s2, new2) = t.slot_for(src, MediaKind::Audio, now).unwrap();
-        assert!(new1);
-        assert!(!new2);
+        let s1 = t.slot_for(src, MediaKind::Audio, now).unwrap().mid;
+        let s2 = t.slot_for(src, MediaKind::Audio, now).unwrap().mid;
         assert_eq!(s1, s2);
         // only one slot occupied
         assert_eq!(t.slots.iter().filter(|s| s.src.is_some()).count(), 1);
@@ -785,8 +892,10 @@ mod tests {
     fn slot_for_fills_free_slots_before_stealing() {
         let now = Instant::now();
         let mut t = table_with(MediaKind::Audio, 2, now);
-        let (a, _) = t.slot_for((1, mid("u1")), MediaKind::Audio, now).unwrap();
-        let (b, _) = t.slot_for((2, mid("u2")), MediaKind::Audio, now).unwrap();
+        let a = t.slot_for((1, mid("u1")), MediaKind::Audio, now).unwrap();
+        let a = a.mid;
+        let b = t.slot_for((2, mid("u2")), MediaKind::Audio, now).unwrap();
+        let b = b.mid;
         assert_ne!(a, b);
         // both occupied; a third publisher with no idle steal window fails
         assert!(t.slot_for((3, mid("u3")), MediaKind::Audio, now).is_none());
@@ -796,15 +905,15 @@ mod tests {
     fn slot_for_steals_longest_idle_past_threshold() {
         let t0 = Instant::now();
         let mut t = table_with(MediaKind::Video, 1, t0);
-        let (stolen_mid, _) = t.slot_for((1, mid("old")), MediaKind::Video, t0).unwrap();
-        // mark as idle past the steal window
-        t.slots[0].last_data = t0;
+        let slot = t.slot_for((1, mid("old")), MediaKind::Video, t0).unwrap();
+        slot.needs_keyframe = false; // its keyframe came through
+        let stolen_mid = slot.mid;
         let later = t0 + SLOT_IDLE_STEAL + Duration::from_millis(1);
-        let (got, newly) = t
+        let slot = t
             .slot_for((2, mid("new")), MediaKind::Video, later)
             .unwrap();
-        assert_eq!(got, stolen_mid);
-        assert!(newly);
+        assert_eq!(slot.mid, stolen_mid);
+        assert!(slot.needs_keyframe, "a new publisher starts on a keyframe");
         assert_eq!(t.slots[0].src, Some((2, mid("new"))));
     }
 
@@ -913,7 +1022,27 @@ mod tests {
         let mut t = SlotTable::default();
         t.push(mid("v0"), MediaKind::Video, now);
         assert!(t.slot_for((1, mid("up")), MediaKind::Audio, now).is_none());
-        let (m, _) = t.slot_for((1, mid("up")), MediaKind::Video, now).unwrap();
-        assert_eq!(m, mid("v0"));
+        let slot = t.slot_for((1, mid("up")), MediaKind::Video, now).unwrap();
+        assert_eq!(slot.mid, mid("v0"));
+    }
+
+    #[test]
+    fn slot_clock_carries_on_across_publishers() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut clock = SlotClock::default();
+        let mut send = |numer: u64, at: Instant| clock.map(MediaTime::from_90khz(numer), at);
+
+        assert_eq!(send(5_000_000, t0).numer(), 5_000_000);
+        assert_eq!(send(5_003_000, t0 + ms(33)).numer(), 5_003_000);
+        // out of order: mapped with the same offset, does not rewind the clock
+        assert_eq!(send(5_001_500, t0 + ms(34)).numer(), 5_001_500);
+        assert_eq!(clock.last.unwrap().0, 5_003_000);
+
+        // someone else takes the slot one second later, their clock far behind
+        clock.rebind = true;
+        let mut send = |numer: u64, at: Instant| clock.map(MediaTime::from_90khz(numer), at);
+        assert_eq!(send(700, t0 + ms(1033)).numer(), 5_003_000 + 90_000);
+        assert_eq!(send(3_700, t0 + ms(1066)).numer(), 5_003_000 + 93_000);
     }
 }

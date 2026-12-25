@@ -269,3 +269,167 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
         .filter(|t| !t.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::mint;
+    use crate::engine::Engine;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use std::net::UdpSocket;
+    use tower::ServiceExt;
+
+    const SECRET: &str = "s3cret";
+
+    /// The real router in front of a real engine.
+    fn api() -> Router {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let engine = Engine::new(socket, addr, cmd_rx, 8, 4).unwrap();
+        std::thread::spawn(move || engine.run());
+        router_with(cmd_tx)
+    }
+
+    fn router_with(cmd_tx: mpsc::Sender<Cmd>) -> Router {
+        let cfg = Config {
+            secret: SECRET.into(),
+            ..Config::default()
+        };
+        router(AppState {
+            cfg: Arc::new(cfg),
+            cmd_tx,
+        })
+    }
+
+    async fn call(
+        api: &Router,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        send(api, req).await
+    }
+
+    async fn send(api: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let res = api.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), MAX_BODY).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn offer() -> String {
+        use str0m::media::{Direction, MediaKind};
+        let mut rtc = str0m::Rtc::new(std::time::Instant::now());
+        let mut change = rtc.sdp_api();
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        change.apply().unwrap().0.to_sdp_string()
+    }
+
+    #[tokio::test]
+    async fn a_session_belongs_to_one_user_in_one_room() {
+        let api = api();
+        let ana = mint("ana", "office", SECRET, 60);
+        let body = serde_json::json!({ "token": ana, "sdp_offer": offer() });
+        let (status, res) = call(&api, "POST", "/v1/sessions", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(res["sdp_answer"].as_str().unwrap().contains("a=ice-lite"));
+        let path = format!("/v1/sessions/{}", res["session_id"]);
+
+        // same user, other room; other user, same room: neither owns it
+        for stranger in [
+            mint("ana", "lobby", SECRET, 60),
+            mint("sam", "office", SECRET, 60),
+        ] {
+            let body = serde_json::json!({ "token": stranger, "peers": null });
+            let (status, _) = call(&api, "PATCH", &path, body.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, _) = call(&api, "DELETE", &path, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        let body = serde_json::json!({ "token": ana, "peers": ["theo"] });
+        let (status, _) = call(&api, "PATCH", &path, body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let body = serde_json::json!({ "token": ana });
+        let (status, _) = call(&api, "DELETE", &path, body.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&api, "DELETE", &path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn stats_only_show_the_room_in_the_token() {
+        let api = api();
+        for (user, room) in [("ana", "acme"), ("sam", "globex")] {
+            let token = mint(user, room, SECRET, 60);
+            let body = serde_json::json!({ "token": token, "sdp_offer": offer() });
+            assert_eq!(
+                call(&api, "POST", "/v1/sessions", body).await.0,
+                StatusCode::OK
+            );
+        }
+        let get = |auth: Option<String>| {
+            let mut req = Request::builder().uri("/v1/stats");
+            if let Some(token) = auth {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            req.body(Body::empty()).unwrap()
+        };
+        let (status, _) = send(&api, get(None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, stats) = send(&api, get(Some(mint("ana", "acme", SECRET, 60)))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            stats,
+            serde_json::json!({ "sessions": 2, "rooms": { "acme": 1 } })
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_requests_are_refused_before_the_engine() {
+        // no engine behind this one: reaching it would answer 503
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        drop(cmd_rx);
+        let api = router_with(cmd_tx);
+        let good = mint("ana", "office", SECRET, 60);
+        let forged = mint("ana", "office", "guess", 60);
+        let many = vec!["x"; MAX_PEERS + 1];
+
+        let cases = [
+            (
+                serde_json::json!({ "token": forged, "sdp_offer": "v=0" }),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "token": good, "sdp_offer": "not sdp" }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({ "token": good, "sdp_offer": offer(), "peers": many }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({ "token": good, "sdp_offer": "x".repeat(MAX_BODY) }),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                serde_json::json!({ "token": good, "sdp_offer": offer() }),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ];
+        for (body, expected) in cases {
+            let (status, _) = call(&api, "POST", "/v1/sessions", body).await;
+            assert_eq!(status, expected);
+        }
+        let (status, _) = call(&api, "GET", "/healthz", serde_json::Value::Null).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}

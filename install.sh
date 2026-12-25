@@ -59,6 +59,12 @@ esac
 
 echo "Detected platform: ${OS}-${ARCH}"
 
+if [ "${OS}-${ARCH}" = "darwin-amd64" ]; then
+  echo "Error: there is no prebuilt binary for Intel Macs. Build from source:"
+  echo "  git clone https://github.com/${REPO} && cd sfu && cargo build --release"
+  exit 1
+fi
+
 if command -v curl >/dev/null 2>&1; then
   fetch() { curl -fsSL "$1"; }
 elif command -v wget >/dev/null 2>&1; then
