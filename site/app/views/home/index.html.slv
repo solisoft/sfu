@@ -1,55 +1,68 @@
-<section class="hero">
-  <h1>Group calls that stay in the group.</h1>
-  <p class="lede">
-    soli-sfu forwards WebRTC audio and video between the people in a
-    conversation, and nobody else. One Rust binary, one UDP port, no
-    transcoding.
-  </p>
-  <div class="actions">
-    <a class="btn primary" href="/install">Install soli-sfu</a>
-    <a class="btn ghost" href="/architecture">See how it works</a>
+<section class="hero wrap">
+  <h1>A switchboard for group calls</h1>
+  <div>
+    <p class="pitch">
+      soli-sfu receives each person's audio and video once and forwards it
+      only to the people in their conversation. One Rust binary, one UDP port.
+    </p>
+    <div class="actions">
+      <a class="plate" href="/install">Install soli-sfu</a>
+      <a href="/architecture">How it works</a>
+    </div>
   </div>
-  <p class="oneliner"><code>curl -sSL https://raw.githubusercontent.com/solisoft/sfu/main/install.sh | sh</code></p>
 </section>
 
-<section class="plan" aria-labelledby="plan-caption">
-  <figure>
-    <div class="scroller" tabindex="0" aria-label="Floor plan, scrolls sideways on small screens"><svg id="floorplan" viewBox="0 0 1200 460" role="img" aria-labelledby="plan-caption"></svg></div>
-    <figcaption>
-      <p id="plan-caption">
-        Each colour is one conversation. A speaker uploads once, and the SFU
-        sends the packet back out only to that speaker's circle. When Noor
-        walks into the meeting room, the app updates her peers and she starts
-        hearing Jo and Elif.
-      </p>
-    </figcaption>
-  </figure>
-</section>
-
-<section class="section" aria-labelledby="join">
-  <h2 id="join">What happens when someone joins</h2>
-  <p class="intro">Four steps, one HTTPS round trip, and the browser never renegotiates afterwards.</p>
-  <div class="journey">
-    <ol class="steps">
-      <li>
-        <h3>Your app signs a token</h3>
-        <p>The Soli app mints a short-lived token naming the user and the room, with the HMAC builtins it already has. The SFU keeps no user database.</p>
-      </li>
-      <li>
-        <h3>The browser sends one offer</h3>
-        <p>One peer connection: the microphone, a video sender kept for later, and a fixed set of receive slots, posted to <code>/v1/sessions</code>.</p>
-      </li>
-      <li>
-        <h3>Media goes straight to the port</h3>
-        <p>The answer names a single address. The browser reaches it over UDP directly, with no STUN or TURN servers to run.</p>
-      </li>
-      <li>
-        <h3>The group decides who hears whom</h3>
-        <p>When the conversation changes shape, the app sends the new <code>peers</code> list. It applies to the next packet, without a media gap.</p>
-      </li>
-    </ol>
+<section aria-label="Interactive switchboard">
+  <div class="board-frame">
+    <div class="board" id="board"></div>
+  </div>
+  <div class="board-notes wrap">
     <div>
-      <div class="code" data-lang="js" data-label="join.js"><pre><code>const pc = new RTCPeerConnection();
+      <p>
+        Press a name to make that person talk. Pick 1, 2 or 3 under it to move
+        them to another conversation. The cords move, the jacks never do.
+      </p>
+      <p class="say" id="board-say" aria-live="polite">Six people in two conversations. Each sends one stream, and soli-sfu sends 12 back out.</p>
+    </div>
+    <div>
+      <p>What the browsers send to the API:</p>
+      <pre class="requests" id="board-requests" tabindex="0" aria-label="API requests"></pre>
+    </div>
+  </div>
+</section>
+
+<hr class="groove">
+
+<section class="panel wrap" aria-labelledby="call">
+  <h2 id="call">Placing a call</h2>
+  <p class="intro">One signed token, one HTTPS round trip, and the browser never negotiates again.</p>
+  <ol class="steps">
+    <li>
+      <span class="n" aria-hidden="true">1</span>
+      <div>
+        <h3>Your app signs a token</h3>
+        <p>
+          It names one user and one room, and it expires. A Soli app signs it
+          with the builtins it already has. The SFU keeps no user database and
+          never calls your app.
+        </p>
+      </div>
+      <div class="code" data-lang="soli" data-label="in your Soli app"><pre><code>exp     = DateTime.utc.to_unix + 3600
+payload = Base64.encode(user_id) + ":" + Base64.encode(room) + ":" + str(exp)
+signed  = "sfu1." + payload
+token   = signed + "." + Crypto.hmac(signed, secret)</code></pre></div>
+    </li>
+    <li>
+      <span class="n" aria-hidden="true">2</span>
+      <div>
+        <h3>The browser makes one offer</h3>
+        <p>
+          It sends the microphone, keeps a video sender ready for the camera,
+          and reserves its receive slots. The answer names a single address,
+          so media goes there directly, with no STUN or TURN server to run.
+        </p>
+      </div>
+      <div class="code" data-lang="js" data-label="in the browser"><pre><code>const pc = new RTCPeerConnection();
 pc.addTransceiver(mic, { direction: 'sendonly' });
 const cam = pc.addTransceiver('video', { direction: 'sendonly' });
 for (let i = 0; i &lt; 8; i++) pc.addTransceiver('audio', { direction: 'recvonly' });
@@ -59,72 +72,125 @@ await pc.setLocalDescription(await pc.createOffer());
 const res = await fetch(SFU + '/v1/sessions', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ token, sdp_offer: pc.localDescription.sdp, peers }),
+  body: JSON.stringify({ token, peers, sdp_offer: pc.localDescription.sdp }),
 });
 const { session_id, sdp_answer } = await res.json();
 await pc.setRemoteDescription({ type: 'answer', sdp: sdp_answer });</code></pre></div>
+    </li>
+    <li>
+      <span class="n" aria-hidden="true">3</span>
+      <div>
+        <h3>People change conversation</h3>
+        <p>
+          Send the new list of people each listener should hear. It applies to
+          the next packet, without a gap and without touching the connection.
+        </p>
+      </div>
       <div class="code" data-lang="http" data-label="when the group changes"><pre><code>PATCH /v1/sessions/3
-{ "token": "sfu1.…", "peers": ["jo", "elif", "noor"] }
+{ "token": "sfu1.…", "peers": ["sam", "lou", "ines"] }
 
-<span class="c">204 No Content</span></code></pre></div>
-    </div>
-  </div>
+204 No Content</code></pre></div>
+    </li>
+  </ol>
 </section>
 
-<section class="section" aria-labelledby="ideas">
-  <h2 id="ideas">Three decisions that keep it small</h2>
-  <p class="intro">soli-sfu is about two thousand lines of Rust because each of these removes a whole category of machinery.</p>
-  <dl class="ideas">
+<hr class="groove">
+
+<section class="panel wrap split" aria-labelledby="why">
+  <h2 id="why">Why it stays simple</h2>
+  <dl class="facts">
     <div>
-      <dt>One port for everyone</dt>
-      <dd>ICE-lite on a single UDP socket. You open one firewall rule; peers are told apart by their STUN username and source address.</dd>
+      <dt>Slots are wired once</dt>
+      <dd>
+        Every browser reserves 8 audio and 4 video slots in its first offer.
+        When someone new speaks, the server binds them to a free slot. There
+        is no new offer and answer to exchange with every listener.
+      </dd>
     </div>
     <div>
-      <dt>Slots instead of renegotiation</dt>
-      <dd>Each browser reserves 8 audio and 4 video receive slots up front. The SFU rebinds them as people start and stop talking.</dd>
+      <dt>A slot always plays like one stream</dt>
+      <dd>
+        When a slot passes from one camera to another, its clock carries on
+        and the picture starts on a full frame. Viewers never see one person
+        smeared over another.
+      </dd>
     </div>
     <div>
-      <dt>Groups, not rooms</dt>
-      <dd>Media reaches only the user ids in each listener's <code>peers</code>. One office of forty can hold ten separate conversations.</dd>
+      <dt>One line into the building</dt>
+      <dd>
+        Everyone shares a single UDP port, 3478 by default. You open one
+        firewall rule, whether you have four people or four hundred.
+      </dd>
+    </div>
+    <div>
+      <dt>Nobody waits for a lost packet</dt>
+      <dd>
+        Packets leave in the same turn of the loop they arrive in. A missing
+        piece of audio is skipped rather than waited for, so one lost packet
+        costs 20 milliseconds of sound and not a third of a second.
+      </dd>
     </div>
   </dl>
 </section>
 
-<section class="section" aria-labelledby="mesh">
-  <h2 id="mesh">Why not a peer-to-peer mesh</h2>
-  <p class="intro">
-    In a mesh, everyone uploads their stream once per listener, and a home
-    connection gives up at four or five people. Through an SFU, everyone
-    uploads exactly once.
-  </p>
-  <table class="compare">
-    <thead>
-      <tr><th scope="col">Group size</th><th scope="col">Uploads per person, mesh</th><th scope="col">Through soli-sfu</th></tr>
-    </thead>
-    <tbody>
-      <tr><td class="n">2</td><td><div class="bar"><b style="width:26px"></b><span>1</span></div></td><td><div class="bar sfu"><b style="width:26px"></b><span>1</span></div></td></tr>
-      <tr><td class="n">4</td><td><div class="bar"><b style="width:78px"></b><span>3</span></div></td><td><div class="bar sfu"><b style="width:26px"></b><span>1</span></div></td></tr>
-      <tr><td class="n">6</td><td><div class="bar"><b style="width:130px"></b><span>5</span></div></td><td><div class="bar sfu"><b style="width:26px"></b><span>1</span></div></td></tr>
-      <tr><td class="n">8</td><td><div class="bar"><b style="width:182px"></b><span>7</span></div></td><td><div class="bar sfu"><b style="width:26px"></b><span>1</span></div></td></tr>
-      <tr><td class="n">10</td><td><div class="bar"><b style="width:234px"></b><span>9</span></div></td><td><div class="bar sfu"><b style="width:26px"></b><span>1</span></div></td></tr>
-    </tbody>
-  </table>
+<hr class="groove">
+
+<section class="panel wrap" aria-labelledby="cost">
+  <h2 id="cost">What it takes to run</h2>
+  <p class="intro">Nothing is transcoded, so what you pay for is bandwidth. Put your own numbers in.</p>
+  <form class="estimator">
+    <p class="estimate">
+      <label><input type="number" name="groups" value="10" min="1" max="999" aria-label="Number of conversations"> conversations</label>
+      of <label><input type="number" name="people" value="6" min="2" max="9" aria-label="People in each conversation"> people,</label>
+      with <label><input type="number" name="cameras" value="1" min="0" max="4" aria-label="Cameras on in each conversation"> cameras on</label> in each.
+    </p>
+    <dl class="results">
+      <div><dt>The server sends</dt><dd><output name="egress">42 Mbps</output></dd></div>
+      <div><dt>A person on camera uploads</dt><dd><output name="upload">640 kbps</output></dd></div>
+      <div><dt>The same person, in a mesh</dt><dd><output name="mesh">3.2 Mbps</output></dd></div>
+    </dl>
+    <p class="fine">
+      Counted at 40 kbps per voice and 600 kbps per camera, with every
+      microphone open. In a mesh there is no server and each person uploads
+      to everyone else. Nine people and four cameras is what the default slots
+      hold.
+    </p>
+  </form>
 </section>
 
-<section class="section" aria-labelledby="limits">
-  <h2 id="limits">What it leaves out on purpose</h2>
-  <p class="intro">Each of these would multiply the code. None is needed for conversations of two to eight people.</p>
-  <ul class="limits">
-    <li><strong>No simulcast or congestion control.</strong> Cap bitrates in the browser, around 64 kbps for audio and 600 kbps for video.</li>
-    <li><strong>No TCP or TURN fallback.</strong> Networks that block UDP outright will not connect.</li>
-    <li><strong>Slots cap what one person receives.</strong> 8 voices and 4 cameras by default: right for conversations, wrong for an all-hands broadcast.</li>
-    <li><strong>State lives in memory.</strong> A restart drops live calls, and clients rejoin on their own.</li>
-  </ul>
+<hr class="groove">
+
+<section class="panel wrap split" aria-labelledby="limits">
+  <h2 id="limits">When to use something else</h2>
+  <dl class="facts">
+    <div>
+      <dt>You are broadcasting to a crowd</dt>
+      <dd>One listener receives 8 voices and 4 cameras by default. That suits a conversation, not an all-hands.</dd>
+    </div>
+    <div>
+      <dt>Your users have very uneven connections</dt>
+      <dd>There is no simulcast and no congestion control. Everyone gets the same video, so you cap the bitrate in the browser.</dd>
+    </div>
+    <div>
+      <dt>Their networks block UDP</dt>
+      <dd>There is no TCP or TURN fallback. Those people will not connect.</dd>
+    </div>
+    <div>
+      <dt>Calls must survive a restart</dt>
+      <dd>Sessions live in memory. A restart ends live calls, and clients have to join again.</dd>
+    </div>
+  </dl>
 </section>
 
-<section class="closing">
-  <div>
-    <p>Run it next to your proxy, open one UDP port, and your calls scale past the mesh.</p>
-    <a class="btn primary" href="/install">Install soli-sfu</a>
+<hr class="groove">
+
+<section class="panel wrap" aria-labelledby="get">
+  <h2 id="get">Install it</h2>
+  <div class="last">
+    <p class="command"><code>curl -sSL https://raw.githubusercontent.com/solisoft/sfu/main/install.sh | sh</code></p>
+    <p>
+      For Linux and Apple Silicon. The <a href="/install">install guide</a>
+      also covers Docker, building from source and the first run.
+    </p>
   </div>
 </section>

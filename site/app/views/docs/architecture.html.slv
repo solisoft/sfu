@@ -7,8 +7,8 @@
   </p>
 
   <h2 id="topology">Two planes</h2>
-  <div class="code" data-lang="text"><pre><code>browser ──HTTPS (soli-proxy)──▶ control API  (axum,  :9300)   offers, groups
-browser ──UDP, direct────────▶ media engine (str0m, :3478)   RTP / RTCP, one port</code></pre></div>
+  <div class="code" data-lang="text"><pre><code>browser --- HTTPS, through soli-proxy ---&gt; control API   axum,  :9300   offers, groups
+browser --- UDP, direct -----------------&gt; media engine  str0m, :3478   RTP and RTCP</code></pre></div>
   <p>
     The control plane is a small HTTP API for the offer/answer exchange and
     group updates. It runs on a two-thread async runtime and talks to the
@@ -20,7 +20,7 @@ browser ──UDP, direct────────▶ media engine (str0m, :3478)
   <p>Every turn of the loop does four things, in order:</p>
   <ol>
     <li><strong>Commands.</strong> Admit new sessions, apply <code>peers</code> changes, answer stats.</li>
-    <li><strong>Drive.</strong> Poll each session until str0m returns a timeout: send what it asks to send, forward media events, relay keyframe requests. Time is fed to a session only when its own deadline is due.</li>
+    <li><strong>Drive.</strong> Poll every session that received something or whose deadline is due, until it has nothing left to say: send what it asks to send, forward media, relay keyframe requests. A forwarded packet leaves in this same step. Idle sessions are skipped.</li>
     <li><strong>Read.</strong> Wait up to 20 ms for one datagram, then take whatever else is already queued without waiting, at most 64 per turn.</li>
     <li><strong>Reap.</strong> Drop sessions whose ICE has died, and sessions that never connected within 30 seconds.</li>
   </ol>
@@ -33,9 +33,10 @@ browser ──UDP, direct────────▶ media engine (str0m, :3478)
     </p>
   </div>
   <p>
-    Incoming datagrams are matched to a session by source address from a
-    small cache; only the first packets from a new address, or STUN checks,
-    ask every session whether the packet is theirs.
+    A signed ICE check tells the engine which session is behind an address, and
+    every later packet from that address goes straight to that session. All
+    checked addresses count, not only the one ICE settled on: a laptop on both
+    Wi-Fi and a cable may send its media over either.
   </p>
 
   <h2 id="ice-lite">ICE-lite on one port</h2>
@@ -60,8 +61,15 @@ browser ──UDP, direct────────▶ media engine (str0m, :3478)
   <ul>
     <li>Each browser reserves <code>audio_slots</code> (8) and <code>video_slots</code> (4) receive-only m-lines in its first offer.</li>
     <li>The engine binds speakers to free slots as their packets arrive. A slot whose speaker has been silent for 3 seconds can be taken by a new one.</li>
-    <li>A newly bound video slot asks the speaker for a keyframe, so the new viewer sees a picture at once. Keyframe requests to one track are spaced at least 500 ms apart.</li>
+    <li>A newly bound video slot stays quiet until the speaker's next keyframe, which the SFU asks for at once. Frames before it only make sense on top of a picture this viewer does not have. Requests to one track are spaced at least 500 ms apart.</li>
+    <li>Timestamps carry on when a slot changes hands. Each browser starts its RTP clock at a random value, so the SFU shifts the new speaker's to follow the old one's.</li>
     <li>An offer with more m-lines than the configured counts is truncated to them.</li>
+  </ul>
+
+  <h2 id="loss">Lost packets</h2>
+  <ul>
+    <li><strong>Audio is never held back.</strong> Opus is not retransmitted, so waiting for a lost packet only delays the ones behind it. The listener's own jitter buffer reorders and conceals.</li>
+    <li><strong>Video is repaired, then restarted.</strong> Missing packets are requested again. If one never comes, viewers keep the last good picture and the SFU asks the speaker for a keyframe.</li>
   </ul>
 
   <h2 id="groups">Group-scoped forwarding</h2>
@@ -84,7 +92,7 @@ browser ──UDP, direct────────▶ media engine (str0m, :3478)
 
   <h2 id="lifecycle">Session lifecycle</h2>
   <ul>
-    <li><strong>Join.</strong> POST an offer. A second session for the same user and room replaces the first, so reconnecting is safe.</li>
+    <li><strong>Join.</strong> POST an offer. A second session for the same user and room replaces the first, once its offer is accepted. Reconnecting is safe, and a broken offer does not end a live call.</li>
     <li><strong>Leave.</strong> DELETE it, or simply go away: ICE notices within seconds and the session is reaped, freeing every slot it fed.</li>
     <li><strong>Never connect.</strong> A session with no completed ICE and DTLS after 30 seconds is dropped.</li>
     <li><strong>Restart.</strong> State is in memory only. Live calls drop and clients rejoin.</li>

@@ -6,7 +6,7 @@
 <body>
   <a class="skip" href="#main">Skip to content</a>
 <%- partial("shared/masthead", { "active": @page ?? "" }) %>
-  <div class="docs-shell">
+  <div class="docs wrap">
 <%- partial("docs/toc", { "active": @page ?? "" }) %>
     <main id="main">
 <%= yield %>

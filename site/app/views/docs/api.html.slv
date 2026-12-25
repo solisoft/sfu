@@ -37,7 +37,7 @@
   <ul>
     <li>The room comes from the token, not the body. A browser cannot join a room it was not given a token for.</li>
     <li><code>peers</code> lists who this person hears, at most 256 ids. Leave it out, or send <code>null</code>, to hear the whole room.</li>
-    <li>Posting again for the same user and room replaces the earlier session.</li>
+    <li>Posting again for the same user and room replaces the earlier session. If the new offer is refused, the earlier one stays up.</li>
   </ul>
 
   <h2 id="peers">Change the group</h2>

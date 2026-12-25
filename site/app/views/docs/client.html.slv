@@ -58,7 +58,7 @@ await camTx.sender.replaceTrack(cam.getVideoTracks()[0]);</code></pre></div>
   <h2 id="bitrate">Cap your bitrate</h2>
   <p>The SFU does no congestion control, so the browser must not send more than listeners can take.</p>
   <div class="code" data-lang="js"><pre><code>const p = camTx.sender.getParameters();
-p.encodings = [{ maxBitrate: 600_000 }];   <span class="c">// about 600 kbps for video</span>
+p.encodings[0].maxBitrate = 600_000;   <span class="c">// about 600 kbps for video</span>
 await camTx.sender.setParameters(p);</code></pre></div>
 
   <h2 id="leave">Leave</h2>

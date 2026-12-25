@@ -9,7 +9,7 @@
   <table>
     <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
     <tbody>
-      <tr><td><code>public_ip</code></td><td><code>127.0.0.1</code></td><td>The address put in every answer. Browsers reach it over UDP, so in production it is the machine's public IP.</td></tr>
+      <tr><td><code>public_ip</code></td><td><code>127.0.0.1</code></td><td>The address put in every answer. Browsers reach it over UDP, so in production it is the machine's public IP, v4 or v6. The server refuses <code>0.0.0.0</code> and warns about a loopback address. With <code>control_addr</code> on loopback too, media listens on loopback only.</td></tr>
       <tr><td><code>udp_port</code></td><td><code>3478</code></td><td>The single media port. Open it in the firewall; never proxy it.</td></tr>
       <tr><td><code>control_addr</code></td><td><code>127.0.0.1:9300</code></td><td>Where the HTTP API listens. Keep it on loopback behind soli-proxy.</td></tr>
       <tr><td><code>secret</code></td><td></td><td>The token secret. Prefer the environment variable.</td></tr>
@@ -27,7 +27,8 @@
   <h2 id="systemd">systemd</h2>
   <p>
     SIGTERM shuts down cleanly: the HTTP side stops, then the media thread
-    finishes its turn and exits.
+    finishes its turn and exits. If the media thread ever dies, the process
+    exits with an error so that systemd starts a new one.
   </p>
   <div class="code" data-lang="ini" data-label="/etc/systemd/system/soli-sfu.service"><pre><code>[Unit]
 Description=soli-sfu media server
@@ -46,6 +47,15 @@ Nice=-5
 [Install]
 WantedBy=multi-user.target</code></pre></div>
 
+  <h2 id="buffers">UDP buffers</h2>
+  <p>
+    All media shares one socket, and a few keyframes landing together overflow
+    the usual kernel buffer. The server asks for 4 MiB and logs a warning at
+    startup if the kernel grants less. Allow it with:
+  </p>
+  <div class="code" data-lang="ini" data-label="/etc/sysctl.d/90-soli-sfu.conf"><pre><code>net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304</code></pre></div>
+
   <h2 id="proxy">soli-proxy in front</h2>
   <p>Only the control plane goes through the proxy.</p>
   <div class="code" data-lang="proxyconf" data-label="proxy.conf"><pre><code>sfu.example.com -&gt; http://127.0.0.1:9300</code></pre></div>
@@ -59,15 +69,16 @@ WantedBy=multi-user.target</code></pre></div>
 
   <h2 id="capacity">Capacity</h2>
   <p>
-    Forwarding costs bandwidth, not CPU. A group of <code>n</code> sends the
-    SFU <code>n</code> streams and receives <code>n × (n − 1)</code> back.
+    Nothing is transcoded, so plan for bandwidth. A group of <code>n</code>
+    sends the SFU <code>n</code> streams and receives
+    <code>n × (n - 1)</code> back.
   </p>
   <table>
     <thead><tr><th>Load</th><th>Audio only, ~40 kbps</th><th>Plus one camera, ~600 kbps</th></tr></thead>
     <tbody>
       <tr><td>One group of 4</td><td>~0.5 Mbps out</td><td>~2.3 Mbps out</td></tr>
-      <tr><td>One group of 8</td><td>~2.2 Mbps out</td><td>~6.5 Mbps out</td></tr>
-      <tr><td>Ten groups of 6</td><td>~12 Mbps out</td><td>~48 Mbps out</td></tr>
+      <tr><td>One group of 8</td><td>~2.2 Mbps out</td><td>~6.4 Mbps out</td></tr>
+      <tr><td>Ten groups of 6</td><td>~12 Mbps out</td><td>~42 Mbps out</td></tr>
     </tbody>
   </table>
   <p>A small VPS on a 1 Gbps port carries a whole company's office day.</p>

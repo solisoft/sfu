@@ -27,6 +27,7 @@ curl -sSL https://raw.githubusercontent.com/solisoft/sfu/main/install.sh | sudo 
       <tr><td>macOS Apple Silicon</td><td><code>soli-sfu-darwin-arm64.tar.gz</code></td></tr>
     </tbody>
   </table>
+  <p>There is no binary for Intel Macs: build from source.</p>
   <div class="code" data-lang="shell"><pre><code>curl -sSLO https://github.com/solisoft/sfu/releases/latest/download/soli-sfu-linux-amd64.tar.gz
 curl -sSLO https://github.com/solisoft/sfu/releases/latest/download/soli-sfu-linux-amd64.tar.gz.sha256
 echo "$(cat soli-sfu-linux-amd64.tar.gz.sha256)  soli-sfu-linux-amd64.tar.gz" | sha256sum -c
@@ -39,7 +40,7 @@ sudo install -m 755 soli-sfu /usr/local/bin/</code></pre></div>
     in <code>public_ip</code> must really reach the media port, and a NATed
     bridge breaks ICE.
   </p>
-  <div class="code" data-lang="shell"><pre><code>docker run -d --name soli-sfu \
+  <div class="code" data-lang="shell"><pre><code>docker run -d --name soli-sfu --restart on-failure \
   --network host \
   -e SOLI_SFU_SECRET=... \
   -e SOLI_SFU_PUBLIC_IP=203.0.113.10 \
@@ -56,7 +57,7 @@ cd sfu
 cargo build --release      <span class="c"># target/release/soli-sfu</span></code></pre></div>
 
   <h2 id="first-run">First run</h2>
-  <div class="code" data-lang="shell" data-label="shell"><pre><code><span class="c"># 1. copy the example config and set public_ip to the machine's public address</span>
+  <div class="code" data-lang="shell"><pre><code><span class="c"># 1. copy the example config and set public_ip to the machine's public address</span>
 cp config.example.toml sfu.toml
 
 <span class="c"># 2. the same secret as the Soli app that mints tokens</span>
@@ -69,7 +70,7 @@ soli-sfu sfu.toml
   <ul>
     <li>Open UDP <code>3478</code> in the firewall. Do not proxy it.</li>
     <li>Put soli-proxy in front of <code>:9300</code> for TLS (see <a href="/ops">Production</a>).</li>
-    <li>Check it: <code>curl http://127.0.0.1:9300/healthz</code>, then open <code>examples/client.html</code> in two tabs.</li>
+    <li>Check it: <code>curl http://127.0.0.1:9300/healthz</code>, then open <code>examples/client.html</code> in two tabs, with a token for each person from <code>soli-sfu mint-token &lt;user&gt; &lt;room&gt;</code>.</li>
   </ul>
 
   <h2 id="local">Trying it locally</h2>
