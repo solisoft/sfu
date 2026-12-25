@@ -1,0 +1,97 @@
+<article class="doc">
+  <h1>Install</h1>
+  <p class="lede">
+    Use the installer, a release tarball, Docker, or build from source.
+    Each tagged release ships binaries for Linux (amd64, arm64) and macOS
+    (Apple Silicon), each with a SHA-256 checksum.
+  </p>
+
+  <h2 id="installer">Installer script</h2>
+  <p>
+    The script detects your platform, downloads the latest release, checks
+    it against the published SHA-256 and refuses to install if the checksum
+    is missing or wrong. It installs to <code>~/.local/bin</code>, or
+    <code>/usr/local/bin</code> as root or with <code>--system</code>.
+  </p>
+  <div class="code" data-lang="shell"><pre><code>curl -sSL https://raw.githubusercontent.com/solisoft/sfu/main/install.sh | sh
+
+<span class="c"># system-wide</span>
+curl -sSL https://raw.githubusercontent.com/solisoft/sfu/main/install.sh | sudo sh</code></pre></div>
+
+  <h2 id="tarballs">Release tarballs</h2>
+  <table>
+    <thead><tr><th>Platform</th><th>File</th></tr></thead>
+    <tbody>
+      <tr><td>Linux x86_64</td><td><code>soli-sfu-linux-amd64.tar.gz</code></td></tr>
+      <tr><td>Linux ARM64</td><td><code>soli-sfu-linux-arm64.tar.gz</code></td></tr>
+      <tr><td>macOS Apple Silicon</td><td><code>soli-sfu-darwin-arm64.tar.gz</code></td></tr>
+    </tbody>
+  </table>
+  <div class="code" data-lang="shell"><pre><code>curl -sSLO https://github.com/solisoft/sfu/releases/latest/download/soli-sfu-linux-amd64.tar.gz
+curl -sSLO https://github.com/solisoft/sfu/releases/latest/download/soli-sfu-linux-amd64.tar.gz.sha256
+echo "$(cat soli-sfu-linux-amd64.tar.gz.sha256)  soli-sfu-linux-amd64.tar.gz" | sha256sum -c
+tar xzf soli-sfu-linux-amd64.tar.gz
+sudo install -m 755 soli-sfu /usr/local/bin/</code></pre></div>
+
+  <h2 id="docker">Docker</h2>
+  <p>
+    Tagged releases push an image to GHCR. Use host networking: the address
+    in <code>public_ip</code> must really reach the media port, and a NATed
+    bridge breaks ICE.
+  </p>
+  <div class="code" data-lang="shell"><pre><code>docker run -d --name soli-sfu \
+  --network host \
+  -e SOLI_SFU_SECRET=... \
+  -e SOLI_SFU_PUBLIC_IP=203.0.113.10 \
+  -v /etc/soli/sfu.toml:/etc/soli/sfu.toml:ro \
+  ghcr.io/solisoft/sfu:latest</code></pre></div>
+
+  <h2 id="source">Build from source</h2>
+  <p>
+    A stable Rust toolchain, a C compiler and <code>cmake</code>. The crypto
+    is aws-lc-rs, so there is no OpenSSL to install.
+  </p>
+  <div class="code" data-lang="shell"><pre><code>git clone https://github.com/solisoft/sfu
+cd sfu
+cargo build --release      <span class="c"># target/release/soli-sfu</span></code></pre></div>
+
+  <h2 id="first-run">First run</h2>
+  <div class="code" data-lang="shell" data-label="shell"><pre><code><span class="c"># 1. copy the example config and set public_ip to the machine's public address</span>
+cp config.example.toml sfu.toml
+
+<span class="c"># 2. the same secret as the Soli app that mints tokens</span>
+export SOLI_SFU_SECRET=...
+
+<span class="c"># 3. run it</span>
+soli-sfu sfu.toml
+<span class="c">#   media:   udp 0.0.0.0:3478 (advertised as &lt;public_ip&gt;:3478, ice-lite)</span>
+<span class="c">#   control: http://127.0.0.1:9300</span></code></pre></div>
+  <ul>
+    <li>Open UDP <code>3478</code> in the firewall. Do not proxy it.</li>
+    <li>Put soli-proxy in front of <code>:9300</code> for TLS (see <a href="/ops">Production</a>).</li>
+    <li>Check it: <code>curl http://127.0.0.1:9300/healthz</code>, then open <code>examples/client.html</code> in two tabs.</li>
+  </ul>
+
+  <h2 id="local">Trying it locally</h2>
+  <p>
+    <code>dev.toml</code> binds to loopback and accepts unsigned
+    <code>dev.&lt;user&gt;.&lt;room&gt;</code> tokens, so the test client works
+    without a secret:
+  </p>
+  <div class="code" data-lang="shell"><pre><code>cargo run -- dev.toml
+open examples/client.html   <span class="c"># in two tabs, same room</span></code></pre></div>
+
+  <h2 id="releasing">Releasing</h2>
+  <p>
+    Every push runs tests, <code>clippy -D warnings</code>,
+    <code>fmt --check</code> and <code>cargo audit</code>. A <code>v*</code>
+    tag that matches the <code>Cargo.toml</code> version drafts a release,
+    builds the three binaries with checksums, publishes it and pushes the
+    Docker image.
+  </p>
+  <div class="code" data-lang="shell"><pre><code>git tag v0.1.0 &amp;&amp; git push origin v0.1.0</code></pre></div>
+
+  <nav class="pager" aria-label="Pages">
+    <a class="next" href="/architecture"><small>Next</small>How it works</a>
+  </nav>
+</article>

@@ -1,0 +1,8 @@
+<footer class="footer">
+  <span>soli-sfu is MIT licensed, built on <a href="https://github.com/algesten/str0m">str0m</a>.</span>
+  <span class="spacer"></span>
+  <a href="/security">Security model</a>
+  <a href="/ops">Production</a>
+  <a href="https://github.com/solisoft/sfu/releases">Releases</a>
+</footer>
+<script defer src="<%= public_path("js/site.js") %>"></script>

@@ -1,0 +1,9 @@
+# Dev server state (pid, port, local dev token)
+/.soli/
+
+.env
+.env.local
+*.log
+*.pid
+coverage/
+.DS_Store

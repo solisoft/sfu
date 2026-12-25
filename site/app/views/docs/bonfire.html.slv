@@ -1,0 +1,52 @@
+<article class="doc">
+  <h1>Bonfire</h1>
+  <p class="lede">
+    soli-sfu was built for bonfire's 3D office, and the integration is
+    optional. Without <code>SOLI_SFU_URL</code>, the office stays a
+    peer-to-peer mesh. With it, conversations larger than
+    <code>SOLI_SFU_THRESHOLD</code> (4 by default) move their media to the SFU.
+  </p>
+
+  <h2 id="how">How it fits</h2>
+  <ol>
+    <li><strong>Tokens are minted on the server.</strong> An <code>Sfu</code> service mirrors <code>GatherWs.mint_token</code> with the <code>sfu1.</code> prefix and the room <code>spatial:&lt;cid&gt;</code>. The page receives it alongside the gather token.</li>
+    <li><strong>The page switches past the threshold.</strong> <code>reconcileRtc</code> already works out the conversation group every 300 ms. Up to four people it keeps the mesh; from five it closes the mesh legs and opens one SFU connection.</li>
+    <li><strong>Group changes become PATCH calls.</strong> Where the page updates the conversation bar on a membership change, it also sends the new <code>peers</code>.</li>
+    <li><strong>Tiles do not change.</strong> Remote tracks arrive on slots instead of separate connections, and the tiles already key on live, unmuted video tracks.</li>
+  </ol>
+
+  <h2 id="mapping">Office to SFU</h2>
+  <table>
+    <thead><tr><th>In the office</th><th>In the SFU</th></tr></thead>
+    <tbody>
+      <tr><td>A company's office, <code>spatial:&lt;cid&gt;</code></td><td>A room, from the token</td></tr>
+      <tr><td>A proximity conversation</td><td>Each member's <code>peers</code> set</td></tr>
+      <tr><td>Walking away</td><td>A <code>PATCH</code> without the person who left</td></tr>
+      <tr><td>Leaving the office</td><td><code>DELETE</code>, or ICE reaping</td></tr>
+      <tr><td>A locked circle</td><td>Outsiders absent from members' <code>peers</code>; see the note below</td></tr>
+    </tbody>
+  </table>
+  <div class="callout warn">
+    <p>
+      A locked circle is only private at the media level if browsers cannot
+      set their own <code>peers</code>. Either route <code>PATCH</code>
+      through bonfire, or give locked circles a room of their own. The
+      <a href="/security#groups">security model</a> explains why.
+    </p>
+  </div>
+
+  <h2 id="why-not-always">Why not always use the SFU</h2>
+  <ul>
+    <li>A one-to-one chat through an SFU adds a server hop and its bandwidth for nothing; the mesh is free and faster.</li>
+    <li>The mesh is already hardened: deadlock watchdog, away survival, autoplay recovery. The SFU only needs to win where the mesh cannot go.</li>
+    <li>The switch point is a setting. Move it as real numbers come in.</li>
+  </ul>
+  <p>
+    Signalling stays where it is: the gather WebSocket still carries moves,
+    knocks and circle frames. The SFU only replaces the media legs.
+  </p>
+
+  <nav class="pager" aria-label="Pages">
+    <a href="/security"><small>Previous</small>Security model</a>
+  </nav>
+</article>

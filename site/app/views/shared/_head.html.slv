@@ -1,0 +1,33 @@
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+<% site = "https://sfu.solisoft.net" %>
+<% page_url = site + (@page == "home" || @page.nil? ? "/" : "/" + @page) %>
+<% page_description = @description ?? "A small WebRTC SFU in Rust: one binary, one UDP port, and audio and video that only reach the people in your conversation." %>
+<% share_image = site + public_path("images/og.png") %>
+<% share_image_alt = "soli-sfu: a floor plan where one speaker's audio goes through the SFU only to the people in their own circle" %>
+  <title><%= page_title %></title>
+  <meta name="description" content="<%= page_description %>">
+  <link rel="canonical" href="<%= page_url %>">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="soli-sfu">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="<%= page_title %>">
+  <meta property="og:description" content="<%= page_description %>">
+  <meta property="og:url" content="<%= page_url %>">
+  <meta property="og:image" content="<%= share_image %>">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="<%= share_image_alt %>">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="<%= page_title %>">
+  <meta name="twitter:description" content="<%= page_description %>">
+  <meta name="twitter:image" content="<%= share_image %>">
+  <meta name="twitter:image:alt" content="<%= share_image_alt %>">
+  <meta name="theme-color" content="#eef2f5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f1726" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='19' y='11' width='11' height='10' rx='2' fill='%2316243b'/%3E%3Ccircle cx='6' cy='8' r='4' fill='%23d9472f'/%3E%3Ccircle cx='6' cy='24' r='4' fill='%2323935f'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fragment+Mono&family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="<%= public_path("css/site.css") %>">

@@ -1,0 +1,91 @@
+<!doctype html>
+<!-- Source of public/images/og.png (1200x630), the social share card.
+     Regenerate with:
+       chromium --headless=new --hide-scrollbars --window-size=1200,630 \
+         --virtual-time-budget=4000 --screenshot=site/public/images/og.png \
+         file://$PWD/site/deploy/og/og.html -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Fragment+Mono&family=Schibsted+Grotesk:wght@500;700;800&display=block" rel="stylesheet">
+<style>
+  :root {
+    --paper: #eef2f5; --sheet: #f8fafb; --ink: #16243b; --ink-2: #44546b; --ink-3: #6f7e91;
+    --line: #c9d3dc; --grid: #dbe3ea; --g1: #d9472f; --g2: #d99a12; --g3: #23935f;
+  }
+  * { margin: 0; box-sizing: border-box; }
+  html, body { width: 1200px; height: 630px; overflow: hidden; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: "Schibsted Grotesk", sans-serif;
+    display: grid;
+    grid-template-columns: 560px 1fr;
+    gap: 24px;
+    padding: 64px 56px 56px 72px;
+  }
+  .text { display: flex; flex-direction: column; }
+  .mark { display: flex; align-items: center; gap: 14px; font-weight: 800; font-size: 34px; letter-spacing: -0.02em; }
+  h1 { margin-top: 56px; font-size: 76px; line-height: 0.98; letter-spacing: -0.045em; font-weight: 800; }
+  p { margin-top: 28px; font-size: 27px; line-height: 1.35; color: var(--ink-2); font-weight: 500; max-width: 25ch; }
+  .url { margin-top: auto; font-family: "Fragment Mono", monospace; font-size: 22px; color: var(--ink-3); }
+  svg.plan { width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+  <div class="text">
+    <div class="mark">
+      <svg width="44" height="35" viewBox="0 0 30 24" aria-hidden="true"><rect x="17" y="7" width="12" height="10" rx="2" fill="#16243b"/><circle cx="5" cy="5" r="4" fill="#d9472f"/><circle cx="5" cy="19" r="4" fill="#23935f"/><path d="M9 5 L17 11 M9 19 L17 13" stroke="#16243b" stroke-width="1.5" stroke-dasharray="2 2"/></svg>
+      soli-sfu
+    </div>
+    <h1>Group calls that stay in the group.</h1>
+    <p>A WebRTC SFU in Rust. One binary, one UDP port, no transcoding.</p>
+    <div class="url">sfu.solisoft.net</div>
+  </div>
+
+  <!-- The floor plan, frozen mid-packet: Ana speaks once, and the SFU forwards
+       only to Theo and Mia. The other circles hear nothing. -->
+  <svg class="plan" viewBox="0 0 540 510" aria-hidden="true">
+    <defs>
+      <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+        <path d="M30 0 V30 M0 30 H30" stroke="#dbe3ea" stroke-width="1"/>
+      </pattern>
+    </defs>
+    <rect x="0.5" y="0.5" width="539" height="509" rx="8" fill="#f8fafb" stroke="#c9d3dc"/>
+    <rect x="1" y="1" width="538" height="508" rx="8" fill="url(#grid)"/>
+    <!-- walls -->
+    <path d="M20 20 H380 V490 H20 Z M200 20 V150 M200 205 V490 M20 270 H120 M170 270 H200 M200 300 H300 M345 300 H380"
+          stroke="#16243b" stroke-width="3" fill="none" stroke-linecap="square"/>
+    <!-- circles -->
+    <circle cx="105" cy="140" r="78" fill="#d9472f" fill-opacity="0.1" stroke="#d9472f" stroke-width="1.5" stroke-dasharray="5 5"/>
+    <circle cx="290" cy="400" r="72" fill="#d99a12" fill-opacity="0.1" stroke="#d99a12" stroke-width="1.5" stroke-dasharray="5 5"/>
+    <circle cx="105" cy="385" r="70" fill="#23935f" fill-opacity="0.1" stroke="#23935f" stroke-width="1.5" stroke-dasharray="5 5"/>
+    <!-- everyone is linked to the one port -->
+    <g stroke="#c9d3dc" stroke-width="1.2" stroke-dasharray="3 4">
+      <path d="M150 165 L430 255 M100 196 L430 255 M255 375 L430 255 M325 385 L430 255 M285 445 L430 255 M75 360 L430 255 M135 410 L430 255"/>
+    </g>
+    <!-- Ana's packet: one upload, forwarded only inside her circle -->
+    <g stroke="#d9472f" stroke-width="3" fill="none" stroke-linecap="round">
+      <path d="M72 112 L430 255"/>
+      <path d="M430 255 L148 158" stroke-dasharray="1 7"/>
+      <path d="M430 255 L100 196" stroke-dasharray="1 7"/>
+    </g>
+    <circle cx="72" cy="112" r="24" fill="none" stroke="#d9472f" stroke-width="2" opacity="0.45"/>
+    <!-- people -->
+    <g stroke="#f8fafb" stroke-width="3">
+      <circle cx="72" cy="112" r="13" fill="#d9472f"/>
+      <circle cx="150" cy="165" r="13" fill="#d9472f"/>
+      <circle cx="100" cy="196" r="13" fill="#d9472f"/>
+      <circle cx="255" cy="375" r="13" fill="#d99a12"/>
+      <circle cx="325" cy="385" r="13" fill="#d99a12"/>
+      <circle cx="285" cy="445" r="13" fill="#d99a12"/>
+      <circle cx="75" cy="360" r="13" fill="#23935f"/>
+      <circle cx="135" cy="410" r="13" fill="#23935f"/>
+    </g>
+    <!-- the SFU -->
+    <rect x="410" y="205" width="112" height="100" rx="10" fill="#16243b"/>
+    <text x="466" y="248" text-anchor="middle" fill="#eef2f5" font-family="Schibsted Grotesk" font-weight="700" font-size="19">soli-sfu</text>
+    <text x="466" y="276" text-anchor="middle" fill="#eef2f5" opacity="0.8" font-family="Fragment Mono" font-size="15">udp :3478</text>
+  </svg>
+</body>
+</html>

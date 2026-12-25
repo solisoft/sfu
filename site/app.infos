@@ -1,0 +1,19 @@
+# Local soli-proxy entry (https://sfu.solisoft.test). The site is static
+# views only: no database, no sessions.
+name = "sfu.solisoft.test"
+domain = "sfu.solisoft.test"
+
+# `--strict-port`: the proxy health-checks the port it assigned, so an app
+# that quietly moved to port+1 would read as unhealthy.
+start_script = "soli serve . --port $PORT --strict-port"
+stop_script = ""
+
+health_check = "/health"
+graceful_timeout = 30
+
+port_range_start = 20000
+port_range_end = 30000
+
+[development]
+# views and CSS reload live while the site is being edited
+start_script = "soli serve . --dev --port $PORT --strict-port"

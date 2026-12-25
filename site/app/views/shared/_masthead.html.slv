@@ -1,0 +1,12 @@
+<header class="masthead">
+  <a class="wordmark" href="/" aria-label="soli-sfu home">
+    <svg width="30" height="24" viewBox="0 0 30 24" aria-hidden="true"><rect x="17" y="7" width="12" height="10" rx="2" fill="currentColor"/><circle cx="5" cy="5" r="4" fill="#d9472f"/><circle cx="5" cy="19" r="4" fill="#23935f"/><path d="M9 5 L17 11 M9 19 L17 13" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2 2"/></svg>
+    soli-sfu
+  </a>
+  <nav aria-label="Main">
+    <a href="/install"<%- active == "install" ? " aria-current=\"page\"" : "" %>>Install</a>
+    <a href="/architecture"<%- active == "architecture" ? " aria-current=\"page\"" : "" %>>How it works</a>
+    <a href="/api"<%- active == "api" ? " aria-current=\"page\"" : "" %>>API</a>
+    <a href="https://github.com/solisoft/sfu">GitHub</a>
+  </nav>
+</header>

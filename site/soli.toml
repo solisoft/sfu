@@ -1,0 +1,5 @@
+[package]
+name = "sfu-site"
+version = "0.2.0"
+main = "app.sl"
+soli_version = "3.3.2"

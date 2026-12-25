@@ -1,0 +1,97 @@
+<article class="doc">
+  <h1>How it works</h1>
+  <p class="lede">
+    One OS thread, one UDP socket, and one str0m state machine per person.
+    str0m is sans-IO: it owns no sockets and spawns no tasks. soli-sfu feeds
+    it packets and the clock, and it says what to send.
+  </p>
+
+  <h2 id="topology">Two planes</h2>
+  <div class="code" data-lang="text"><pre><code>browser ──HTTPS (soli-proxy)──▶ control API  (axum,  :9300)   offers, groups
+browser ──UDP, direct────────▶ media engine (str0m, :3478)   RTP / RTCP, one port</code></pre></div>
+  <p>
+    The control plane is a small HTTP API for the offer/answer exchange and
+    group updates. It runs on a two-thread async runtime and talks to the
+    media thread over a channel. The media plane is the single UDP socket,
+    and it never goes through a proxy.
+  </p>
+
+  <h2 id="loop">The media loop</h2>
+  <p>Every turn of the loop does four things, in order:</p>
+  <ol>
+    <li><strong>Commands.</strong> Admit new sessions, apply <code>peers</code> changes, answer stats.</li>
+    <li><strong>Drive.</strong> Poll each session until str0m returns a timeout: send what it asks to send, forward media events, relay keyframe requests. Time is fed to a session only when its own deadline is due.</li>
+    <li><strong>Read.</strong> Wait up to 20 ms for one datagram, then take whatever else is already queued without waiting, at most 64 per turn.</li>
+    <li><strong>Reap.</strong> Drop sessions whose ICE has died, and sessions that never connected within 30 seconds.</li>
+  </ol>
+  <div class="callout">
+    <p>
+      The read step is bounded on purpose. Media arrives every few
+      milliseconds, so a loop that reads until the socket goes quiet never
+      gets back to forwarding. A test floods the port faster than the tick
+      and checks that commands are still answered.
+    </p>
+  </div>
+  <p>
+    Incoming datagrams are matched to a session by source address from a
+    small cache; only the first packets from a new address, or STUN checks,
+    ask every session whether the packet is theirs.
+  </p>
+
+  <h2 id="ice-lite">ICE-lite on one port</h2>
+  <p>
+    The SFU is always the reachable side, so it runs ICE-lite: it never
+    starts connectivity checks, it only answers them. Every session shares
+    the one UDP port, and each answer carries a single host candidate,
+    <code>public_ip:udp_port</code>. Browsers need no STUN servers, and TURN
+    only matters on networks that block UDP entirely.
+  </p>
+  <p>
+    All sessions share one DTLS certificate, generated at startup, so a new
+    join costs no key generation on the media thread. Offers are parsed on
+    the HTTP side before they reach it.
+  </p>
+
+  <h2 id="slots">Slots instead of renegotiation</h2>
+  <p>
+    A new speaker normally means a new m-line for every listener, and an SDP
+    renegotiation for each of them. soli-sfu avoids it:
+  </p>
+  <ul>
+    <li>Each browser reserves <code>audio_slots</code> (8) and <code>video_slots</code> (4) receive-only m-lines in its first offer.</li>
+    <li>The engine binds speakers to free slots as their packets arrive. A slot whose speaker has been silent for 3 seconds can be taken by a new one.</li>
+    <li>A newly bound video slot asks the speaker for a keyframe, so the new viewer sees a picture at once. Keyframe requests to one track are spaced at least 500 ms apart.</li>
+    <li>An offer with more m-lines than the configured counts is truncated to them.</li>
+  </ul>
+
+  <h2 id="groups">Group-scoped forwarding</h2>
+  <p>
+    Each session carries a <code>peers</code> set: the user ids it should
+    hear. When a speaker's packet arrives, it goes to room-mates whose set
+    contains that speaker. <code>null</code> means everyone in the room,
+    which suits a plain meeting.
+  </p>
+  <div class="code" data-lang="rust" data-label="src/engine.rs"><pre><code>fn hears(peers: &amp;Option&lt;HashSet&lt;String&gt;&gt;, speaker: &amp;str) -&gt; bool {
+    match peers {
+        None      =&gt; true,                     <span class="c">// open room</span>
+        Some(set) =&gt; set.contains(speaker),    <span class="c">// a circle</span>
+    }
+}</code></pre></div>
+  <p>
+    When a set shrinks, slots bound to people no longer heard are freed at
+    once, so a newcomer finds room.
+  </p>
+
+  <h2 id="lifecycle">Session lifecycle</h2>
+  <ul>
+    <li><strong>Join.</strong> POST an offer. A second session for the same user and room replaces the first, so reconnecting is safe.</li>
+    <li><strong>Leave.</strong> DELETE it, or simply go away: ICE notices within seconds and the session is reaped, freeing every slot it fed.</li>
+    <li><strong>Never connect.</strong> A session with no completed ICE and DTLS after 30 seconds is dropped.</li>
+    <li><strong>Restart.</strong> State is in memory only. Live calls drop and clients rejoin.</li>
+  </ul>
+
+  <nav class="pager" aria-label="Pages">
+    <a href="/install"><small>Previous</small>Install</a>
+    <a class="next" href="/api"><small>Next</small>Control API</a>
+  </nav>
+</article>

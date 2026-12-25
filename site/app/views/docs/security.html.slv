@@ -1,0 +1,68 @@
+<article class="doc">
+  <h1>Security model</h1>
+  <p class="lede">
+    What soli-sfu protects, what it leaves to your app, and the limits it
+    enforces. Read this before you rely on groups for privacy.
+  </p>
+
+  <h2 id="enforced">What the server enforces</h2>
+  <ul>
+    <li><strong>Rooms.</strong> A session's room comes from a signed token, never from the request body. Nobody joins a room they were not given a token for.</li>
+    <li><strong>Ownership.</strong> Changing, dropping or inspecting a session needs a token for the same user and the same room.</li>
+    <li><strong>Media encryption.</strong> Every session is DTLS-SRTP. The SFU forwards encrypted packets between legs it terminates itself.</li>
+    <li><strong>Stats.</strong> A token only reveals its own room's head count, plus the server-wide total.</li>
+  </ul>
+
+  <h2 id="groups">Groups are chosen by the listener</h2>
+  <p>
+    <code>peers</code> decides who a person hears, and it is set by whoever
+    holds that person's token. If the browser talks to the SFU directly, a
+    user can widen their own set, or send <code>null</code>, and hear
+    everyone in the room.
+  </p>
+  <div class="callout warn">
+    <p>
+      For a circle that must stay private, do one of these: keep the token on
+      your server and have the app make the <code>PATCH</code> calls, or give
+      the private circle its own room. Rooms are signed into the token, so
+      the second is enforced by the SFU itself.
+    </p>
+  </div>
+
+  <h2 id="limits">Limits</h2>
+  <table>
+    <thead><tr><th>Limit</th><th>Value</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Request body</td><td>256 KiB</td><td>An offer is about 30 KiB; larger bodies are refused with 413.</td></tr>
+      <tr><td><code>peers</code> entries</td><td>256</td><td>The set is consulted for every forwarded packet.</td></tr>
+      <tr><td>Receive slots</td><td>8 audio, 4 video</td><td>Extra m-lines in an offer are ignored, so one offer cannot inflate memory.</td></tr>
+      <tr><td>Connect deadline</td><td>30 s</td><td>An offer that never completes ICE and DTLS does not hold a session forever.</td></tr>
+      <tr><td>Keyframe requests</td><td>1 per 500 ms per track</td><td>One listener cannot make a speaker send keyframes nonstop.</td></tr>
+      <tr><td>Engine reply</td><td>5 s</td><td>If the media thread is wedged, requests fail with 503 instead of piling up.</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Offers are parsed on the HTTP side, so a malformed or oversized offer
+    never reaches the media thread.
+  </p>
+
+  <h2 id="deploy">Deployment checklist</h2>
+  <ul>
+    <li>Set a dedicated <code>SOLI_SFU_SECRET</code>, and keep <code>allow_unauthenticated</code> off.</li>
+    <li>Bind <code>control_addr</code> to loopback and reach it only through soli-proxy over TLS.</li>
+    <li>Mint tokens with short lifetimes. A token is a bearer credential until it expires.</li>
+    <li>Install with the script or check the published SHA-256; the installer refuses an unverifiable download.</li>
+  </ul>
+
+  <h2 id="report">Reporting a problem</h2>
+  <p>
+    Open a private security advisory on
+    <a href="https://github.com/solisoft/sfu/security/advisories/new">GitHub</a>
+    rather than a public issue.
+  </p>
+
+  <nav class="pager" aria-label="Pages">
+    <a href="/ops"><small>Previous</small>Production</a>
+    <a class="next" href="/bonfire"><small>Next</small>Bonfire</a>
+  </nav>
+</article>
