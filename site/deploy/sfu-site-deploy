@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Deploy one commit of the website on the server that runs sfu.solisoft.net.
+#
+# This is all the key of .github/workflows/deploy-site.yml can run there. The key
+# sends a commit sha and nothing else; the code itself comes from the main branch
+# of the public repository, so the key cannot put anything on the site that was
+# not merged.
+#
+# Install it on the server, outside the site folder:
+#
+#   install -D -m 0755 site/deploy/sfu-site-deploy ~/bin/sfu-site-deploy
+#
+# and add one line to ~/.ssh/authorized_keys:
+#
+#   command="/home/rocky/bin/sfu-site-deploy",restrict ssh-ed25519 AAAA… github-actions@solisoft/sfu
+#
+# To go back to an earlier version, run the workflow of that commit again.
+# ORIGIN and PROXY are there to try this script away from the server.
+set -euo pipefail
+export PATH=/usr/local/bin:/usr/bin:/bin
+umask 022
+
+name=sfu.solisoft.net
+target="$HOME/sites/$name"
+repo="$HOME/repos/$name.git"
+origin="${ORIGIN:-https://github.com/solisoft/sfu.git}"
+proxy="${PROXY:-https://127.0.0.1:443}"
+try_port="${TRY_PORT:-19655}"
+
+die() { echo "sfu-site-deploy: $*" >&2; exit 1; }
+
+# The processes serving the site. There may be none: the proxy stops an idle site
+# and starts it again on the next request.
+site_pids() {
+    local p
+    for p in $(pgrep -x soli || true); do
+        if [ "$(readlink "/proc/$p/cwd" 2>/dev/null || true)" = "$(readlink -f "$target")" ]; then
+            echo "$p"
+        fi
+    done
+}
+
+code() { curl -sk -o /dev/null -w '%{http_code}' -m 10 "$@" || true; }
+
+through_proxy() {
+    local address="${proxy#*://}"
+    code --resolve "$name:${address##*:}:${address%:*}" "${proxy%%://*}://$name:${address##*:}$1"
+}
+
+sha="${SSH_ORIGINAL_COMMAND:-}"
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "send a full commit sha, nothing else"
+[ -f "$target/app.infos" ] || die "$target has no app.infos: not a site the proxy runs"
+
+mkdir -p "$HOME/repos"
+exec 9> "$HOME/repos/$name.lock"
+flock -w 120 9 || die "another deploy is still running"
+
+[ -d "$repo" ] || git init --quiet --bare "$repo"
+git --git-dir="$repo" fetch --quiet "$origin" +refs/heads/main:refs/heads/main
+git --git-dir="$repo" merge-base --is-ancestor "$sha" main 2>/dev/null || die "$sha is not on main"
+
+stage="$(mktemp -d)"
+trial=""
+trap '[ -z "$trial" ] || kill "$trial" 2>/dev/null || true; rm -rf "$stage"' EXIT
+mkdir "$stage/site"
+git --git-dir="$repo" archive "$sha:site" app config public soli.toml ':(exclude,glob)**/CLAUDE.md' |
+    tar -x -C "$stage/site"
+echo "$sha" > "$stage/site/public/revision.txt"
+
+# Start it here first: once the files are in place, a version that does not start
+# would leave nothing to wake up.
+(cd "$stage/site" && exec soli serve . --port "$try_port" --strict-port --workers 1) > "$stage/log" 2>&1 9>&- &
+trial=$!
+answer=""
+for _ in $(seq 1 30); do
+    answer="$(code "http://127.0.0.1:$try_port/revision.txt")"
+    [ "$answer" = 200 ] && break
+    kill -0 "$trial" 2>/dev/null || break
+    sleep 1
+done
+if [ "$answer" != 200 ] || [ "$(code "http://127.0.0.1:$try_port/")" != 200 ]; then
+    tail -30 "$stage/log" >&2
+    die "$sha does not start on this server; the site was not touched"
+fi
+kill "$trial" && wait "$trial" 2>/dev/null || true
+trial=""
+
+# By content, so a file that did not change keeps its date. Only these four: the
+# server's own app.infos stays as it is.
+rsync -rlpc --delete-delay --delay-updates \
+    "$stage/site/app" "$stage/site/config" "$stage/site/public" "$stage/site/soli.toml" "$target/"
+
+# restart.txt is the proxy's own trigger for a switch without downtime. It says
+# nothing when the new process fails, and the old one keeps answering, so wait
+# until every process seen before is gone and the site answers without them.
+before="$(site_pids)"
+echo "$sha $(date -u +%FT%TZ)" > "$target/restart.txt"
+for _ in $(seq 1 60); do
+    sleep 2
+    [ "$(through_proxy /up)" = 200 ] || continue
+    now="$(site_pids)"
+    [ -n "$now" ] || continue
+    [ -z "$(comm -12 <(sort <<< "$before") <(sort <<< "$now"))" ] || continue
+    for _ in 1 2 3 4 5; do
+        [ "$(through_proxy /)" = 200 ] || die "the site was switched to $sha but / does not answer 200"
+    done
+    echo "serving $sha"
+    exit 0
+done
+die "no new process took over within two minutes; see run/logs/$name on the server"

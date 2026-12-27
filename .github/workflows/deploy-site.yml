@@ -1,0 +1,123 @@
+# Check the website on every pull request that touches it, and deploy it to
+# https://sfu.solisoft.net on every push to main.
+#
+# The deploy key can do one thing on the server: run site/deploy/sfu-site-deploy
+# with a commit sha. That script says how to install it. On the `site`
+# environment, limited to the main branch, the job needs three secrets:
+#
+#   DEPLOY_HOST          the server's address (kept out of this public repository)
+#   DEPLOY_SSH_KEY       the private half of the deploy key
+#   DEPLOY_KNOWN_HOSTS   the server's host key, as `ssh-keyscan -t ed25519` prints it
+#
+# Until they exist the deploy job says so and stops green.
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/deploy-site.yml']
+  pull_request:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/deploy-site.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The version the server runs.
+  SOLI_VERSION: "3.11.0"
+
+jobs:
+  check:
+    name: specs, and every page in production mode
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned soli
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          url="https://github.com/solisoft/soli_lang/releases/download/v$SOLI_VERSION/soli-linux-amd64.tar.gz"
+          curl -fsSL "$url" -o "$tmp/soli.tar.gz"
+          curl -fsSL "$url.sha256" -o "$tmp/soli.sha256"
+          echo "$(grep -oE '^[0-9a-f]{64}' "$tmp/soli.sha256")  $tmp/soli.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/soli.tar.gz" -C "$tmp"
+          sudo install -m 0755 "$(find "$tmp" -type f -name soli -perm -u+x | head -1)" /usr/local/bin/soli
+          soli --version
+
+      - name: Formatting and specs
+        working-directory: site
+        run: |
+          soli fmt --check
+          soli test --coverage --coverage-min 90.0
+
+      - name: Every page answers in production mode
+        working-directory: site
+        run: |
+          set -euo pipefail
+          soli serve . --port 19555 --strict-port --workers 1 > /tmp/site.log 2>&1 &
+          trap 'kill %1 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            curl -sf -o /dev/null http://127.0.0.1:19555/up && break
+            sleep 0.5
+          done
+          fail=0
+          for path in $(soli routes --json | jq -r '.[] | select(.method == "GET") | .path'); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' -m 10 "http://127.0.0.1:19555$path" || true)"
+            echo "$path -> $code"
+            [ "$code" = 200 ] || fail=1
+          done
+          [ "$fail" = 0 ] || { tail -40 /tmp/site.log >&2; exit 1; }
+
+  deploy:
+    name: deploy to the server
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: site
+      url: https://sfu.solisoft.net
+    # Two merges close together must not cross, and a running deploy finishes.
+    concurrency:
+      group: deploy-site
+      cancel-in-progress: false
+    steps:
+      - name: Deploy this commit
+        id: deploy
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HOST" ] || [ -z "$KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::warning title=Site not deployed::DEPLOY_HOST, DEPLOY_SSH_KEY and DEPLOY_KNOWN_HOSTS are not all set on the 'site' environment (see the top of deploy-site.yml)."
+            exit 0
+          fi
+          umask 077
+          cd "$RUNNER_TEMP"
+          trap 'rm -f key hosts' EXIT
+          printf '%s\n' "$KEY" > key
+          printf '%s\n' "$KNOWN_HOSTS" > hosts
+          ssh -T -i key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile=hosts \
+            "rocky@$HOST" "$GITHUB_SHA"
+          echo "done=true" >> "$GITHUB_OUTPUT"
+
+      # From outside, and this commit rather than any 200.
+      - name: The site serves this commit
+        if: steps.deploy.outputs.done
+        run: |
+          for i in $(seq 1 6); do
+            live="$(curl -s -m 10 "https://sfu.solisoft.net/revision.txt?$GITHUB_SHA-$i" || true)"
+            code="$(curl -s -o /dev/null -w '%{http_code}' -m 10 https://sfu.solisoft.net/ || true)"
+            echo "attempt $i: / $code, revision $live"
+            [ "$live" = "$GITHUB_SHA" ] && [ "$code" = 200 ] && exit 0
+            sleep 5
+          done
+          echo "sfu.solisoft.net does not serve $GITHUB_SHA" >&2
+          exit 1

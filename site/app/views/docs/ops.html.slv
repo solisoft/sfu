@@ -1,0 +1,98 @@
+<article class="doc">
+  <h1>Running in production</h1>
+  <p class="lede">
+    One binary, one TOML file, two ports. Because it keeps no state on disk,
+    most operational questions have short answers.
+  </p>
+
+  <h2 id="config">Configuration</h2>
+  <table>
+    <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>public_ip</code></td><td><code>127.0.0.1</code></td><td>The address put in every answer. Browsers reach it over UDP, so in production it is the machine's public IP, v4 or v6. The server refuses <code>0.0.0.0</code> and warns about a loopback address. With <code>control_addr</code> on loopback too, media listens on loopback only.</td></tr>
+      <tr><td><code>udp_port</code></td><td><code>3478</code></td><td>The single media port. Open it in the firewall; never proxy it.</td></tr>
+      <tr><td><code>control_addr</code></td><td><code>127.0.0.1:9300</code></td><td>Where the HTTP API listens. Keep it on loopback behind soli-proxy.</td></tr>
+      <tr><td><code>secret</code></td><td></td><td>The token secret. Prefer the environment variable.</td></tr>
+      <tr><td><code>allow_unauthenticated</code></td><td><code>false</code></td><td>Development only: accept unsigned <code>dev.*</code> tokens.</td></tr>
+      <tr><td><code>audio_slots</code>, <code>video_slots</code></td><td><code>8</code>, <code>4</code></td><td>Receive slots per person: how many voices and cameras one person can get at once.</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Environment overrides: <code>SOLI_SFU_SECRET</code> (or
+    <code>SOLI_WEBHOOK_SECRET</code>) and <code>SOLI_SFU_PUBLIC_IP</code>.
+    Logging follows <code>RUST_LOG</code>, by default
+    <code>soli_sfu=info</code>.
+  </p>
+
+  <h2 id="systemd">systemd</h2>
+  <p>
+    SIGTERM shuts down cleanly: the HTTP side stops, then the media thread
+    finishes its turn and exits. If the media thread ever dies, the process
+    exits with an error so that systemd starts a new one.
+  </p>
+  <div class="code" data-lang="ini" data-label="/etc/systemd/system/soli-sfu.service"><pre><code>[Unit]
+Description=soli-sfu media server
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/soli-sfu /etc/soli/sfu.toml
+EnvironmentFile=/etc/soli/sfu.env
+Environment=RUST_LOG=soli_sfu=info
+Restart=on-failure
+DynamicUser=yes
+NoNewPrivileges=yes
+<span class="c"># media is latency-sensitive</span>
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target</code></pre></div>
+
+  <h2 id="buffers">UDP buffers</h2>
+  <p>
+    All media shares one socket, and a few keyframes landing together overflow
+    the usual kernel buffer. The server asks for 4 MiB and logs a warning at
+    startup if the kernel grants less. Allow it with:
+  </p>
+  <div class="code" data-lang="ini" data-label="/etc/sysctl.d/90-soli-sfu.conf"><pre><code>net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304</code></pre></div>
+
+  <h2 id="proxy">soli-proxy in front</h2>
+  <p>Only the control plane goes through the proxy.</p>
+  <div class="code" data-lang="proxyconf" data-label="proxy.conf"><pre><code>sfu.example.com -&gt; http://127.0.0.1:9300</code></pre></div>
+  <div class="callout warn">
+    <p>
+      Do not put anything in the UDP path. Media goes from the browser to
+      <code>public_ip:3478</code> directly; a proxy there breaks ICE and adds
+      latency.
+    </p>
+  </div>
+
+  <h2 id="capacity">Capacity</h2>
+  <p>
+    Nothing is transcoded, so plan for bandwidth. A group of <code>n</code>
+    sends the SFU <code>n</code> streams and receives
+    <code>n × (n - 1)</code> back.
+  </p>
+  <table>
+    <thead><tr><th>Load</th><th>Audio only, ~40 kbps</th><th>Plus one camera, ~600 kbps</th></tr></thead>
+    <tbody>
+      <tr><td>One group of 4</td><td>~0.5 Mbps out</td><td>~2.3 Mbps out</td></tr>
+      <tr><td>One group of 8</td><td>~2.2 Mbps out</td><td>~6.4 Mbps out</td></tr>
+      <tr><td>Ten groups of 6</td><td>~12 Mbps out</td><td>~42 Mbps out</td></tr>
+    </tbody>
+  </table>
+  <p>A small VPS on a 1 Gbps port carries a whole company's office day.</p>
+
+  <h2 id="debugging">When something is wrong</h2>
+  <ul>
+    <li><strong>No connection at all:</strong> the browser cannot reach <code>public_ip:udp_port</code>. Check the firewall, and that <code>public_ip</code> is right; it is what goes into the answer.</li>
+    <li><strong>Audio one way only:</strong> check both people's <code>peers</code> first, then the speaker's track in <code>chrome://webrtc-internals</code>.</li>
+    <li><strong>More detail:</strong> <code>RUST_LOG=soli_sfu=debug</code> logs slot binding, keyframe requests and each session's lifecycle.</li>
+    <li><strong>Who is connected:</strong> <code>GET /v1/stats</code> with a token for the room you are looking at.</li>
+  </ul>
+
+  <nav class="pager" aria-label="Pages">
+    <a href="/client"><small>Previous</small>Browser client</a>
+    <a class="next" href="/security"><small>Next</small>Security model</a>
+  </nav>
+</article>

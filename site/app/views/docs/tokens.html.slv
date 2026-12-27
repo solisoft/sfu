@@ -1,0 +1,71 @@
+<article class="doc">
+  <h1>Tokens</h1>
+  <p class="lede">
+    A token is a signed, expiring pass for one user in one room. The format
+    matches bonfire's <code>GatherWs</code> tokens, so a Soli app mints them
+    with builtins it already has, and the SFU never calls back into the app.
+  </p>
+
+  <h2 id="format">Format</h2>
+  <div class="code" data-lang="text"><pre><code>sfu1.&lt;base64(user_id)&gt;:&lt;base64(room)&gt;:&lt;unix_exp&gt;.&lt;hmac&gt;
+
+hmac = HMAC-SHA256("sfu1." + payload, secret), lowercase hex</code></pre></div>
+
+  <h2 id="mint">Minting from Soli</h2>
+  <div class="code" data-lang="soli" data-label="app/services/sfu.sl"><pre><code>static def mint_sfu_token(user_id, room)
+  secret = getenv("SOLI_SFU_SECRET") ?? getenv("SOLI_WEBHOOK_SECRET") ?? ""
+  return "" if secret.blank?
+
+  exp     = DateTime.utc().to_unix() + 3600
+  payload = Base64.encode(user_id) + ":" + Base64.encode(room) + ":" + str(exp)
+  signed  = "sfu1." + payload
+  signed + "." + Crypto.hmac(signed, secret)
+end</code></pre></div>
+  <p>
+    <code>Crypto.hmac</code> is HMAC-SHA256 with lowercase hex. The Rust side
+    pins that exact construction in a unit test, so drift on either side
+    fails CI. Keep lifetimes short: an hour is plenty, since a token is only
+    needed to join and to change groups.
+  </p>
+
+  <h2 id="secret">Where the secret comes from</h2>
+  <table>
+    <thead><tr><th>Order</th><th>Source</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>SOLI_SFU_SECRET</code> environment variable. A dedicated secret is best.</td></tr>
+      <tr><td>2</td><td><code>secret</code> in the TOML config.</td></tr>
+      <tr><td>3</td><td><code>SOLI_WEBHOOK_SECRET</code>, to share bonfire's existing secret.</td></tr>
+    </tbody>
+  </table>
+  <p>The server refuses to start with no secret unless dev tokens are enabled.</p>
+
+  <h2 id="cli">Minting from the command line</h2>
+  <div class="code" data-lang="shell"><pre><code>SOLI_SFU_SECRET=... soli-sfu mint-token user-42 spatial:acme 3600
+<span class="c"># sfu1.dXNlci00Mg==:c3BhdGlhbDphY21l:1781240000.9f3a…</span></code></pre></div>
+
+  <h2 id="dev">Dev tokens</h2>
+  <p>
+    With <code>allow_unauthenticated = true</code>, as in
+    <code>dev.toml</code>, the SFU also accepts unsigned
+    <code>dev.&lt;user_id&gt;.&lt;room&gt;</code> tokens. The test client sends
+    one when its token field is empty.
+  </p>
+  <div class="callout warn">
+    <p>
+      Never turn this on in production. A dev token has no signature and no
+      expiry, so anyone who can reach the control API can join any room. The
+      server logs a warning at startup when it is on.
+    </p>
+  </div>
+
+  <h2 id="scope">What a token does not cover</h2>
+  <ul>
+    <li>It does not encrypt media: DTLS-SRTP does that for every session.</li>
+    <li>It does not decide who hears whom inside a room. Whoever holds the token sets <code>peers</code>; read the <a href="/security">security model</a> before relying on it for privacy.</li>
+  </ul>
+
+  <nav class="pager" aria-label="Pages">
+    <a href="/api"><small>Previous</small>Control API</a>
+    <a class="next" href="/client"><small>Next</small>Browser client</a>
+  </nav>
+</article>

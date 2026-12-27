@@ -26,8 +26,13 @@
       <td><code>204</code></td>
     </tr>
     <tr>
+      <td><span class="m post">POST</span><code>/v1/sessions/:id/slots</code></td>
+      <td><code>{token}</code></td>
+      <td><code>{slot_mid: user_id}</code></td>
+    </tr>
+    <tr>
       <td><span class="m get">GET</span><code>/v1/stats</code></td>
-      <td>-</td>
+      <td><code>Authorization: Bearer &lt;token&gt;</code></td>
       <td><code>{sessions, rooms}</code></td>
     </tr>
     <tr>
@@ -60,12 +65,41 @@
   <p>
     When the conversation changes shape (someone walks up, a circle locks),
     PATCH the new peer set. Takes effect on the next packet - no media
-    interruption.
+    interruption. Slots bound to publishers no longer in <code>peers</code>
+    are released immediately so free capacity is available for newcomers.
   </p>
   <pre data-lang="http"><code>PATCH /v1/sessions/3
 { "token": "sfu1....", "peers": ["user-7", "user-12", "user-31"] }
 
 204 No Content</code></pre>
+
+  <h2>Stats</h2>
+  <p>
+    Occupancy (including room names) requires any valid SFU token so a
+    publicly reachable control plane does not leak tenant ids unauthenticated.
+    <code>/healthz</code> stays open for load balancers.
+  </p>
+  <pre data-lang="http"><code>GET /v1/stats
+Authorization: Bearer sfu1....
+
+200 OK
+{ "sessions": 12, "rooms": { "spatial:acme": 4, "spatial:beta": 8 } }</code></pre>
+
+  <h2>Who is on which slot</h2>
+  <p>
+    Slots carry no identity in-band, so a client that wants to label tiles
+    polls its own slot bindings (cheap; poll while a video track is live or
+    after one unmutes):
+  </p>
+  <pre data-lang="http"><code>POST /v1/sessions/3/slots
+{ "token": "sfu1...." }
+
+200 OK
+{ "2": "user-7", "9": "user-12" }   <span class="c">// slot mid -&gt; publisher user_id</span></code></pre>
+  <p>
+    The mids match <code>RTCRtpTransceiver.mid</code> on the client's
+    receive-only transceivers.
+  </p>
 
   <h2>Errors</h2>
   <table>

@@ -1,0 +1,105 @@
+<article class="doc">
+  <h1>Control API</h1>
+  <p class="lede">
+    JSON over HTTP for the offer/answer exchange and group updates. A call
+    makes a handful of requests, not one per packet. Put soli-proxy in front
+    of it for TLS.
+  </p>
+
+  <h2 id="routes">Routes</h2>
+  <table>
+    <thead><tr><th>Route</th><th>Body</th><th>Response</th></tr></thead>
+    <tbody>
+      <tr><td><span class="verb">POST</span><code>/v1/sessions</code></td><td><code>{token, sdp_offer, peers?}</code></td><td><code>{session_id, sdp_answer}</code></td></tr>
+      <tr><td><span class="verb">PATCH</span><code>/v1/sessions/:id</code></td><td><code>{token, peers}</code></td><td><code>204</code></td></tr>
+      <tr><td><span class="verb">DELETE</span><code>/v1/sessions/:id</code></td><td><code>{token}</code></td><td><code>204</code></td></tr>
+      <tr><td><span class="verb">POST</span><code>/v1/sessions/:id/slots</code></td><td><code>{token}</code></td><td><code>{slot_mid: user_id}</code></td></tr>
+      <tr><td><span class="verb">GET</span><code>/v1/stats</code></td><td><code>Authorization: Bearer</code></td><td><code>{sessions, rooms}</code></td></tr>
+      <tr><td><span class="verb">GET</span><code>/healthz</code></td><td></td><td><code>ok</code> or <code>503</code></td></tr>
+    </tbody>
+  </table>
+  <p>
+    Every session route checks that the token's user <em>and</em> room own
+    the session: a token for one room cannot touch the same user's session
+    in another.
+  </p>
+
+  <h2 id="create">Create a session</h2>
+  <div class="code" data-lang="http"><pre><code>POST /v1/sessions
+{
+  "token":     "sfu1.dXNlci00Mg==:c3BhdGlhbDphY21l:1781234567.ab12…",
+  "sdp_offer": "v=0\r\no=- 46117…",
+  "peers":     ["user-7", "user-12"]
+}
+
+<span class="c">200 OK</span>
+{ "session_id": 3, "sdp_answer": "v=0\r\no=- 89221…" }</code></pre></div>
+  <ul>
+    <li>The room comes from the token, not the body. A browser cannot join a room it was not given a token for.</li>
+    <li><code>peers</code> lists who this person hears, at most 256 ids. Leave it out, or send <code>null</code>, to hear the whole room.</li>
+    <li>Posting again for the same user and room replaces the earlier session. If the new offer is refused, the earlier one stays up.</li>
+  </ul>
+
+  <h2 id="peers">Change the group</h2>
+  <p>
+    Send the new set whenever the conversation changes shape. It applies to
+    the next packet. Slots held by people who drop out of the set are freed
+    straight away.
+  </p>
+  <div class="code" data-lang="http"><pre><code>PATCH /v1/sessions/3
+{ "token": "sfu1.…", "peers": ["user-7", "user-12", "user-31"] }
+
+<span class="c">204 No Content</span></code></pre></div>
+
+  <h2 id="slots">Who is on which slot</h2>
+  <p>
+    Slots carry no identity in the media, so a client that labels video
+    tiles asks for its own bindings. The mids match
+    <code>RTCRtpTransceiver.mid</code> on its receive-only transceivers.
+  </p>
+  <div class="code" data-lang="http"><pre><code>POST /v1/sessions/3/slots
+{ "token": "sfu1.…" }
+
+<span class="c">200 OK</span>
+{ "2": "user-7", "9": "user-12" }</code></pre></div>
+
+  <h2 id="stats">Stats</h2>
+  <p>
+    Requires a valid token, and reports only that token's room.
+    <code>sessions</code> is the server-wide total; no other room names are
+    returned, so one tenant cannot list another's offices.
+  </p>
+  <div class="code" data-lang="http"><pre><code>GET /v1/stats
+Authorization: Bearer sfu1.…
+
+<span class="c">200 OK</span>
+{ "sessions": 12, "rooms": { "spatial:acme": 4 } }</code></pre></div>
+
+  <h2 id="health">Health</h2>
+  <p>
+    <code>/healthz</code> needs no token. It answers <code>ok</code> while
+    the media thread is alive and <code>503</code> once it is gone, so a
+    load balancer stops sending people to a broken instance.
+  </p>
+
+  <h2 id="errors">Errors</h2>
+  <table>
+    <thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>400</code></td><td>The offer did not parse or could not be accepted, or <code>peers</code> has more than 256 entries. The body says which.</td></tr>
+      <tr><td><code>401</code></td><td>The token is missing, expired, or signed with another secret.</td></tr>
+      <tr><td><code>404</code></td><td>No session with that id belongs to this token's user and room.</td></tr>
+      <tr><td><code>413</code></td><td>The body is larger than 256 KiB. A normal offer is about 30 KiB.</td></tr>
+      <tr><td><code>503</code></td><td>The media engine is down, or did not answer within 5 seconds.</td></tr>
+    </tbody>
+  </table>
+  <p>
+    CORS accepts any origin, because the browser may call the API from the
+    app's own domain; the token is the authentication.
+  </p>
+
+  <nav class="pager" aria-label="Pages">
+    <a href="/architecture"><small>Previous</small>How it works</a>
+    <a class="next" href="/tokens"><small>Next</small>Tokens</a>
+  </nav>
+</article>

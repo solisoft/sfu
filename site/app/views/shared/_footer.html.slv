@@ -1,0 +1,10 @@
+<hr class="groove">
+<footer class="footer wrap">
+  <p>soli-sfu is MIT licensed and built on <a href="https://github.com/algesten/str0m">str0m</a>.</p>
+  <a href="/security">Security model</a>
+  <a href="/ops">Production</a>
+  <a href="https://github.com/solisoft/sfu/releases">Releases</a>
+</footer>
+<script defer src="<%= public_path("js/code.js") %>"></script>
+<script defer src="<%= public_path("js/board.js") %>"></script>
+<script defer src="<%= public_path("js/demo.js") %>"></script>

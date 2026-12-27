@@ -1,0 +1,31 @@
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+<% site = "https://sfu.solisoft.net" %>
+<% page_url = site + (@page == "home" || @page.nil? ? "/" : "/" + @page) %>
+<% page_description = @description ?? "A small WebRTC SFU in Rust. It receives each person's audio and video once and forwards it only to the people in their conversation." %>
+<% share_image = site + public_path("images/og.png") %>
+<% share_image_alt = "soli-sfu, drawn as a telephone switchboard: coloured cords carry each voice to the people in the same conversation" %>
+  <title><%= page_title %></title>
+  <meta name="description" content="<%= page_description %>">
+  <link rel="canonical" href="<%= page_url %>">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="soli-sfu">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="<%= page_title %>">
+  <meta property="og:description" content="<%= page_description %>">
+  <meta property="og:url" content="<%= page_url %>">
+  <meta property="og:image" content="<%= share_image %>">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="<%= share_image_alt %>">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="<%= page_title %>">
+  <meta name="twitter:description" content="<%= page_description %>">
+  <meta name="twitter:image" content="<%= share_image %>">
+  <meta name="twitter:image:alt" content="<%= share_image_alt %>">
+  <meta name="theme-color" content="#b9d3c1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e2a1e" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23fff' stroke-width='5'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f0402e'/%3E%3C/svg%3E">
+  <link rel="preload" href="/fonts/national-park.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="<%= public_path("css/site.css") %>">

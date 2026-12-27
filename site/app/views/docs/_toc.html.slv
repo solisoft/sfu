@@ -1,0 +1,27 @@
+<nav class="toc" aria-label="Documentation">
+  <div>
+    <section>
+      <h2>Start here</h2>
+      <ol>
+        <li><a href="/install"<%- active == "install" ? " aria-current=\"page\"" : "" %>>Install</a></li>
+        <li><a href="/architecture"<%- active == "architecture" ? " aria-current=\"page\"" : "" %>>How it works</a></li>
+      </ol>
+    </section>
+    <section>
+      <h2>Reference</h2>
+      <ol>
+        <li><a href="/api"<%- active == "api" ? " aria-current=\"page\"" : "" %>>Control API</a></li>
+        <li><a href="/tokens"<%- active == "tokens" ? " aria-current=\"page\"" : "" %>>Tokens</a></li>
+        <li><a href="/client"<%- active == "client" ? " aria-current=\"page\"" : "" %>>Browser client</a></li>
+      </ol>
+    </section>
+    <section>
+      <h2>Running it</h2>
+      <ol>
+        <li><a href="/ops"<%- active == "ops" ? " aria-current=\"page\"" : "" %>>Production</a></li>
+        <li><a href="/security"<%- active == "security" ? " aria-current=\"page\"" : "" %>>Security model</a></li>
+        <li><a href="/bonfire"<%- active == "bonfire" ? " aria-current=\"page\"" : "" %>>Bonfire</a></li>
+      </ol>
+    </section>
+  </div>
+</nav>

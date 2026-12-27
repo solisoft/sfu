@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<%- partial("shared/head", { "page_title": (@title ?? "Docs") + " - soli-sfu" }) %>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+<%- partial("shared/masthead", { "active": @page ?? "" }) %>
+  <div class="docs wrap">
+<%- partial("docs/toc", { "active": @page ?? "" }) %>
+    <main id="main">
+<%= yield %>
+    </main>
+  </div>
+<%- partial("shared/footer", {}) %>
+</body>
+</html>

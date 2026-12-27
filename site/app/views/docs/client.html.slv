@@ -1,0 +1,75 @@
+<article class="doc">
+  <h1>Browser client</h1>
+  <p class="lede">
+    One peer connection per room. The browser fixes its media shape up front,
+    sends a single offer, and never renegotiates. <code>examples/client.html</code>
+    in the repository is the reference.
+  </p>
+
+  <h2 id="offer">Build the offer</h2>
+  <div class="code" data-lang="js" data-label="join.js"><pre><code><span class="c">// no iceServers: the answer carries the SFU's own address</span>
+const pc = new RTCPeerConnection();
+
+<span class="c">// what you send: the mic now, a video sender kept for the camera later</span>
+const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+pc.addTransceiver(mic.getAudioTracks()[0], { direction: 'sendonly' });
+const camTx = pc.addTransceiver('video', { direction: 'sendonly' });
+
+<span class="c">// what you receive: these counts must not exceed audio_slots / video_slots</span>
+for (let i = 0; i &lt; 8; i++) pc.addTransceiver('audio', { direction: 'recvonly' });
+for (let i = 0; i &lt; 4; i++) pc.addTransceiver('video', { direction: 'recvonly' });
+
+await pc.setLocalDescription(await pc.createOffer());
+const res = await fetch(SFU + '/v1/sessions', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ token, sdp_offer: pc.localDescription.sdp, peers }),
+});
+const { session_id, sdp_answer } = await res.json();
+await pc.setRemoteDescription({ type: 'answer', sdp: sdp_answer });</code></pre></div>
+
+  <h2 id="receive">Receive</h2>
+  <p>
+    Every slot fires <code>ontrack</code> once, at setup. Tracks then go live
+    or silent as the SFU binds speakers to them. Attach audio straight away
+    and let it idle; show a video tile on <code>unmute</code> and hide it on
+    <code>mute</code>.
+  </p>
+  <div class="code" data-lang="js"><pre><code>pc.ontrack = (ev) =&gt; {
+  if (ev.track.kind === 'audio') {
+    const a = new Audio();
+    a.autoplay = true;
+    a.srcObject = new MediaStream([ev.track]);
+  } else {
+    ev.track.onunmute = () =&gt; showTile(ev.track);
+    ev.track.onmute   = () =&gt; hideTile(ev.track);
+  }
+};</code></pre></div>
+  <p>
+    To put a name on a tile, ask <code>POST /v1/sessions/:id/slots</code>
+    which user is on each mid; see the <a href="/api#slots">API</a>.
+  </p>
+
+  <h2 id="camera">Turn the camera on later</h2>
+  <p>No renegotiation: give the reserved sender a track.</p>
+  <div class="code" data-lang="js"><pre><code>const cam = await navigator.mediaDevices.getUserMedia({ video: { width: 640 } });
+await camTx.sender.replaceTrack(cam.getVideoTracks()[0]);</code></pre></div>
+
+  <h2 id="bitrate">Cap your bitrate</h2>
+  <p>The SFU does no congestion control, so the browser must not send more than listeners can take.</p>
+  <div class="code" data-lang="js"><pre><code>const p = camTx.sender.getParameters();
+p.encodings[0].maxBitrate = 600_000;   <span class="c">// about 600 kbps for video</span>
+await camTx.sender.setParameters(p);</code></pre></div>
+
+  <h2 id="leave">Leave</h2>
+  <ul>
+    <li><strong>Cleanly:</strong> <code>DELETE /v1/sessions/:id</code>, then <code>pc.close()</code>.</li>
+    <li><strong>Tab closed or crashed:</strong> nothing to do. ICE notices within seconds and the server reaps the session.</li>
+    <li><strong>Reconnect:</strong> post a fresh offer. The old session for the same user and room is replaced.</li>
+  </ul>
+
+  <nav class="pager" aria-label="Pages">
+    <a href="/tokens"><small>Previous</small>Tokens</a>
+    <a class="next" href="/ops"><small>Next</small>Production</a>
+  </nav>
+</article>

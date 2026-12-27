@@ -66,7 +66,7 @@ target = "http://127.0.0.1:9300"</code></pre>
 
   <h2>Debugging</h2>
   <ul>
-    <li><code>GET /v1/stats</code> - sessions and rooms right now.</li>
+    <li><code>GET /v1/stats</code> with <code>Authorization: Bearer &lt;token&gt;</code> - sessions and rooms right now.</li>
     <li><code>chrome://webrtc-internals</code> in the browser - the single most useful tool: per-track bitrate, packet loss, ICE state.</li>
     <li><code>RUST_LOG=soli_sfu=debug</code> - logs slot binding, keyframe relays, per-session lifecycle.</li>
     <li>No audio one way: check the <code>peers</code> sets first (PATCH log), then the publisher's track state in webrtc-internals.</li>

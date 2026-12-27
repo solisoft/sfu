@@ -2,13 +2,13 @@
   <p class="kicker">07 / bonfire integration</p>
   <h1>Plugging into the office</h1>
   <p class="lede">
-    The 3D office currently runs a full client-side mesh
-    (<code>rtcPeers</code> in gather-3d.js). The integration keeps that mesh
-    for small conversations and hands big ones to the SFU - same proximity
-    model, same circles, one media path swap.
+    SHIPPED (and optional): without <code>SOLI_SFU_URL</code> in bonfire's
+    env, the office stays pure client-side mesh. With it, conversations
+    larger than <code>SOLI_SFU_THRESHOLD</code> (default 4) hand their media
+    to the SFU - same proximity model, same circles, one media path swap.
   </p>
 
-  <h2>The plan</h2>
+  <h2>How it works</h2>
   <ol>
     <li><strong>Mint tokens server-side.</strong> An <code>Sfu</code> service in bonfire mirrors <code>GatherWs.mint_token</code> with the <code>sfu1.</code> prefix and room <code>spatial:&lt;cid&gt;</code>; <code>gather#three</code> hands it to the page alongside the existing gather WS token.</li>
     <li><strong>Threshold switch in gather-3d.js.</strong> <code>reconcileRtc</code> already computes the conversation group every 300ms. Group size &lt;= 4: keep the mesh (lowest latency, zero server load). Size 5+: tear down mesh legs and bring up ONE SFU PeerConnection instead.</li>

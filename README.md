@@ -16,6 +16,9 @@ browser ──UDP, direct────────▶ media engine (str0m, :3478)
   No TURN needed for the common case.
 * **No transcoding, no simulcast, no BWE** - v1 forwards packets, period.
   Cap your bitrates client-side.
+* **Slots behave like one stream.** When a slot changes hands the viewer's
+  timestamps carry on, and video resumes on a keyframe of the new speaker, so
+  a decoder never paints one person's frames over another's.
 * **Group-scoped forwarding.** Each session carries a `peers` list (the
   user_ids it should hear - bonfire's proximity group). Media fans out only
   inside the group, never to the whole room.
@@ -39,6 +42,13 @@ SOLI_SFU_SECRET=... cargo run --release -- sfu.toml
 Open UDP `udp_port` in the firewall (default 3478). Front `control_addr`
 with soli-proxy for TLS; never proxy the UDP port.
 
+All media shares one socket, so the server asks for 4 MiB UDP buffers and warns
+at startup if the kernel grants less. To allow them:
+`sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304`.
+
+If the media thread ever dies the process exits with an error, so run it under
+something that restarts it (`Restart=on-failure`, `--restart on-failure`).
+
 ## Control API
 
 | Route | Body | Response |
@@ -46,8 +56,17 @@ with soli-proxy for TLS; never proxy the UDP port.
 | `POST /v1/sessions` | `{token, sdp_offer, peers?}` | `{session_id, sdp_answer}` |
 | `PATCH /v1/sessions/:id` | `{token, peers}` | 204 |
 | `DELETE /v1/sessions/:id` | `{token}` | 204 |
-| `GET /v1/stats` | - | `{sessions, rooms}` |
-| `GET /healthz` | - | `ok` |
+| `POST /v1/sessions/:id/slots` | `{token}` | `{slot_mid: publisher_user_id}` |
+| `GET /v1/stats` | `Authorization: Bearer <token>` | `{sessions, rooms}` |
+| `GET /healthz` | - | `ok`, or 503 once the media engine is gone |
+
+`/v1/stats` requires a valid session token (Bearer) and reports only that
+token's room (`sessions` is the server-wide total), so one tenant cannot list
+another's rooms. `/healthz` stays open for load balancers.
+
+Session routes match the token's user **and room** against the session.
+Bodies are capped at 256 KiB, `peers` at 256 entries; the SDP offer is parsed
+on the HTTP side, never on the media thread.
 
 `peers` is the list of user_ids this subscriber should hear; `null`/omitted
 means everyone in the room. Re-PATCH it whenever the conversation group
@@ -94,8 +113,11 @@ No STUN servers needed: the answer carries the SFU's host candidate.
 * `gather-3d.js`: keep the mesh for groups <= 4; past that, switch the group
   to one SFU PeerConnection (room `spatial:<cid>`), and PATCH `peers` from
   `reconcileRtc` whenever the proximity group changes.
-* Media-level group privacy is enforced server-side by `peers` - a locked
-  circle maps to it directly.
+* `peers` is chosen by whoever holds the session's token. If the browser
+  talks to the SFU directly, a user can widen their own `peers` (or send
+  `null`) and hear everyone in the room. For a locked circle that must stay
+  private, keep the token server-side and have the app proxy `PATCH`, or
+  give private circles their own room - rooms are signed into the token.
 
 ## Limits (v1, deliberate)
 
@@ -106,7 +128,15 @@ No STUN servers needed: the answer carries the SFU's host candidate.
 * Slots bound concurrent publishers per subscriber (defaults 8 audio /
   4 video) - matched to proximity-group sizes, not all-hands broadcasts.
 * In-memory state only: an SFU restart drops live calls (clients re-join).
+* A session that has not connected (ICE + DTLS) within 30 s is dropped.
 
-## Docs site
+## Website
 
-`www/` is a Soli app serving the full documentation (`soli serve www --dev`).
+`site/` is the Soli app for the website and documentation
+(`soli serve site --dev`); locally it is served by soli-proxy at
+https://sfu.solisoft.test. `www/` is the previous docs app.
+
+`.github/workflows/deploy-site.yml` checks the site on each pull request and
+deploys it to https://sfu.solisoft.net on each push to `main`. The server fetches
+the commit itself: `site/deploy/sfu-site-deploy` says how to install it, and the
+workflow lists the secrets it needs. Without them it deploys nothing.
