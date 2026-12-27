@@ -135,3 +135,8 @@ No STUN servers needed: the answer carries the SFU's host candidate.
 `site/` is the Soli app for the website and documentation
 (`soli serve site --dev`); locally it is served by soli-proxy at
 https://sfu.solisoft.test. `www/` is the previous docs app.
+
+`.github/workflows/deploy-site.yml` checks the site on each pull request and
+deploys it to https://sfu.solisoft.net on each push to `main`. The server fetches
+the commit itself: `site/deploy/sfu-site-deploy` says how to install it, and the
+workflow lists the secrets it needs. Without them it deploys nothing.
