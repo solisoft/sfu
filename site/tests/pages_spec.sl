@@ -2,6 +2,7 @@
 
 PAGES = {
   "/": "A switchboard for group calls",
+  "/demo": "Walk up and talk",
   "/install": "Install",
   "/architecture": "How it works",
   "/api": "Control API",

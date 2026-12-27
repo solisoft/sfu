@@ -7,3 +7,4 @@
 </footer>
 <script defer src="<%= public_path("js/code.js") %>"></script>
 <script defer src="<%= public_path("js/board.js") %>"></script>
+<script defer src="<%= public_path("js/demo.js") %>"></script>

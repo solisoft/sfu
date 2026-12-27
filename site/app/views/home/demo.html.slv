@@ -1,0 +1,54 @@
+<section class="hero low wrap">
+  <h1>Walk up and talk</h1>
+  <p class="pitch">
+    Click or tap the floor to walk. Whoever is within earshot joins your conversation,
+    and the walls of the meeting room keep its voices in.
+  </p>
+</section>
+
+<section class="wrap office" id="office" data-src="<%= public_path("js/office.js") %>" aria-label="Demo office">
+  <div class="floor">
+    <canvas id="office-canvas" aria-label="An office seen from above, with seven people in it" role="img"></canvas>
+    <div class="cover" id="office-cover">
+      <picture>
+        <source srcset="<%= public_path("images/office-night.webp") %>" media="(prefers-color-scheme: dark)">
+        <img src="<%= public_path("images/office-day.webp") %>" width="1600" height="1000" alt="A small office with a meeting room, sofas, a long table and bean bags. Coloured cords run from the people talking to a black switchboard, and from there to the people around them.">
+      </picture>
+      <button type="button" class="plate" id="office-open">Open the office</button>
+    </div>
+  </div>
+  <div class="floor-controls" id="office-controls" hidden>
+    <button type="button" class="plate" id="office-talk" aria-pressed="false">Talk</button>
+    <div class="places" id="office-places"></div>
+  </div>
+  <div class="board-notes">
+    <div>
+      <p class="say" id="office-say" aria-live="polite">Seven people work here, and you are one of them.</p>
+      <p id="office-count">The office downloads 240 KB when you open it.</p>
+      <p>
+        The black switchboard is soli-sfu: each voice goes in on one cord and
+        comes out once for each person who should hear it.
+      </p>
+    </div>
+    <div>
+      <p>What the browsers send to the API:</p>
+      <pre class="requests" id="office-requests" tabindex="0" aria-label="API requests"></pre>
+    </div>
+  </div>
+</section>
+
+<hr class="groove">
+
+<section class="panel wrap" aria-labelledby="real">
+  <h2 id="real">What is real here</h2>
+  <p class="intro">The people are made up, they make no sound, and nothing leaves your browser. The rule is the real one.</p>
+  <p class="measure">
+    A client works out who is close enough and lists them in <code>peers</code>.
+    soli-sfu forwards your voice to the people on that list and to nobody else,
+    without a new negotiation: moving away costs one <a href="/api">API request</a>.
+  </p>
+  <p class="measure">
+    The office is the one from <a href="/bonfire">Bonfire</a>, where this runs
+    with real microphones.
+  </p>
+</section>

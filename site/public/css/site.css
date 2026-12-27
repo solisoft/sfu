@@ -260,6 +260,30 @@ a.plate:hover { text-decoration: underline; text-decoration-thickness: 2px; }
 .requests { margin: 0; font-size: 0.82rem; line-height: 1.75; min-height: 10.5em; overflow-x: auto; }
 .requests b { font-weight: 700; }
 
+/* ------------------------------------------------------------------ demo */
+
+.hero.low { padding-block: 14px 6px; align-items: center; grid-template-columns: auto minmax(0, 1fr); }
+.hero.low h1 { font-size: clamp(2.6rem, 5vw, 4.2rem); }
+.hero.low .pitch { margin: 0; font-size: 1.15rem; max-width: 34em; }
+
+/* The office stands straight on the enamel: the canvas has no background. */
+.floor { position: relative; aspect-ratio: 16 / 10; max-height: 78vh; width: 100%; }
+.floor canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; }
+.cover { position: absolute; inset: 0; display: grid; place-items: center; }
+.cover[hidden] { display: none; }
+.cover picture, .cover .plate { grid-area: 1 / 1; }
+.cover picture { width: 100%; height: 100%; min-height: 0; }
+.cover img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.cover .plate { font-size: var(--t-l); }
+.floor-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 26px; padding-top: 10px; }
+.floor-controls[hidden] { display: none; }
+.floor-controls .plate { min-width: 7.6em; text-align: center; }
+.floor-controls .plate[aria-pressed="true"] { background: #a879ff; color: #000; }
+.places { display: flex; flex-wrap: wrap; gap: 6px 22px; }
+.places button { border: 0; padding: 6px 0; background: none; color: inherit; font: inherit; text-decoration: underline; text-underline-offset: 0.2em; text-decoration-thickness: 1px; cursor: pointer; }
+.places button:hover { text-decoration-thickness: 3px; }
+.measure { max-width: 38em; }
+
 /* ------------------------------------------------------------------ code */
 
 .code { margin: 0 0 1.6em; }
@@ -321,7 +345,7 @@ a.plate:hover { text-decoration: underline; text-decoration-thickness: 2px; }
 /* --------------------------------------------------------- small screens */
 
 @media (max-width: 900px) {
-  .hero, .board-notes, .split, .docs { grid-template-columns: minmax(0, 1fr); }
+  .hero, .hero.low, .board-notes, .split, .docs { grid-template-columns: minmax(0, 1fr); }
   .steps > li { grid-template-columns: 2.6rem minmax(0, 1fr); }
   .steps .n { font-size: 2.6rem; }
   .steps .code { grid-column: 1 / -1; margin-top: 18px; }
@@ -333,6 +357,8 @@ a.plate:hover { text-decoration: underline; text-decoration-thickness: 2px; }
   .toc ol { margin-bottom: 0; }
 }
 @media (max-width: 640px) {
+  .floor { aspect-ratio: 1; }
+  .cover img { object-fit: cover; }
   html { font-size: 106.25%; }
   .toc div { grid-template-columns: repeat(2, auto); }
   .toc div section:last-child { grid-column: 1 / -1; margin-top: 12px; }

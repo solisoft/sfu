@@ -1,6 +1,7 @@
 # soli-sfu website: a landing page and the documentation.
 
 get("/", "home#index", name: "root")
+get("/demo", "home#demo", name: "demo")
 
 get("/install", "docs#install", name: "install")
 get("/architecture", "docs#architecture", name: "architecture")

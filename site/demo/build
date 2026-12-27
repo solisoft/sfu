@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Bundle the demo office (site/demo/office.js) into site/public/js/office.js.
+#
+# The office itself, its furniture and its people are Bonfire's 3D engine, which
+# lives in the bonfire repository. This needs a checkout of it:
+#
+#   site/demo/build [path to bonfire]      (default: ../bonfire, next to sfu)
+set -euo pipefail
+cd "$(dirname "$0")"
+engine="$(cd "${1:-../../../bonfire}/public/js" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cat > "$work/tsconfig.json" <<JSON
+{ "compilerOptions": { "baseUrl": "$engine", "paths": { "gather/*": ["gather/*.js"], "three": ["three.module.min.js"] } } }
+JSON
+npx --yes esbuild@0.28.2 office.js --bundle --minify --format=esm --target=es2022 \
+  --tsconfig="$work/tsconfig.json" --legal-comments=eof --outfile=../public/js/office.js
+gzip -9c ../public/js/office.js | wc -c | awk '{ printf "office.js: %d KB compressed\n", $1 / 1000 }'

@@ -1,6 +1,7 @@
 <header class="masthead wrap">
   <a class="plate" href="/" aria-label="soli-sfu home">soli-sfu</a>
   <nav aria-label="Main">
+    <a href="/demo"<%- active == "demo" ? " aria-current=\"page\"" : "" %>>Demo</a>
     <a href="/install"<%- active == "install" ? " aria-current=\"page\"" : "" %>>Install</a>
     <a href="/architecture"<%- active == "architecture" ? " aria-current=\"page\"" : "" %>>How it works</a>
     <a href="/api"<%- active == "api" ? " aria-current=\"page\"" : "" %>>API</a>
